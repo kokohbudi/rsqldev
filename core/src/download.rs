@@ -185,8 +185,24 @@ fn undmg(_: &Path, _: &Path) -> Result<()> {
 /// Where people download rsqldev.
 pub const DOWNLOAD_PAGE: &str = "https://kokohbudi.github.io/rsqldev/";
 
-/// Latest published version (`0.2.2`) from GitHub Releases.
-pub fn latest_version() -> Result<String> {
+/// The latest GitHub release: its version (`0.2.2`) and, when it has one for this platform,
+/// the archive to update from: (url, sha256).
+pub struct Release {
+    pub version: String,
+    pub asset: Option<(String, String)>,
+}
+
+/// Release archive name for this build's platform (as `.github/workflows/build.yml` names them).
+fn asset_name() -> Option<String> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", _) => Some("rsqldev-macos-universal.zip".into()),
+        ("windows", "x86_64") => Some("rsqldev-windows-x64.zip".into()),
+        ("linux", a @ ("x86_64" | "aarch64")) => Some(format!("rsqldev-linux-{a}.tar.gz")),
+        _ => None,
+    }
+}
+
+pub fn latest_release() -> Result<Release> {
     let r = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .user_agent(concat!("rsqldev/", env!("CARGO_PKG_VERSION")))
@@ -194,9 +210,97 @@ pub fn latest_version() -> Result<String> {
         .get("https://api.github.com/repos/kokohbudi/rsqldev/releases/latest")
         .send()?
         .error_for_status()?;
-    let v: serde_json::Value = serde_json::from_str(&r.text()?)?;
-    let tag = v["tag_name"].as_str().ok_or_else(|| anyhow::anyhow!("no tag_name in the release"))?;
-    Ok(tag.trim_start_matches('v').to_string())
+    parse_release(&r.text()?)
+}
+
+fn parse_release(json: &str) -> Result<Release> {
+    let v: serde_json::Value = serde_json::from_str(json)?;
+    let tag = v["tag_name"].as_str().ok_or_else(|| anyhow!("no tag_name in the release"))?;
+    let name = asset_name();
+    // No digest (older releases) = no verified download: the user gets the download page.
+    let asset = v["assets"].as_array().into_iter().flatten().find(|a| name.as_deref() == a["name"].as_str()).and_then(|a| {
+        let sha = a["digest"].as_str()?.strip_prefix("sha256:")?;
+        Some((a["browser_download_url"].as_str()?.to_string(), sha.to_string()))
+    });
+    Ok(Release { version: tag.trim_start_matches('v').to_string(), asset })
+}
+
+const UPDATE_DIR: &str = ".rsqldev-update";
+
+/// Download this platform's release archive (sha256-checked) and put it in place of the
+/// running install; the running process keeps its old files until it exits. Returns the
+/// program to start for the new version.
+/// macOS: the whole `.app` bundle is swapped. Windows / Linux: every file of the archive whose
+/// name exists next to the executable is replaced (the exe and its DLLs; on Linux the binary
+/// in ~/.local/bin alone, not the archive's install.sh / icon).
+pub fn self_update(url: &str, sha256: &str, progress: &mut dyn FnMut(u64, Option<u64>) -> bool) -> Result<PathBuf> {
+    // Taken before the swap: on Linux /proc/self/exe follows the renamed old file.
+    let exe = std::env::current_exe()?.canonicalize()?;
+    swap_in(exe, url.ends_with(".zip"), |archive| fetch(url, sha256, archive, progress))
+}
+
+/// [`self_update`] for the install of `exe`; `get` writes the release archive to the given path.
+fn swap_in(exe: PathBuf, zip: bool, get: impl FnOnce(&Path) -> Result<()>) -> Result<PathBuf> {
+    let bundle = exe.ancestors().nth(3).filter(|p| cfg!(target_os = "macos") && p.extension().is_some_and(|e| e == "app")).map(Path::to_path_buf);
+    let dir = exe.parent().ok_or_else(|| anyhow!("no folder for {}", exe.display()))?.to_path_buf();
+    // Staging next to what is replaced, so the final renames stay on one volume.
+    let staging = match &bundle {
+        Some(b) => b.parent().ok_or_else(|| anyhow!("no folder for {}", b.display()))?.join(UPDATE_DIR),
+        None => dir.join(UPDATE_DIR),
+    };
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging).with_context(|| format!("cannot write to {}", staging.parent().unwrap().display()))?;
+    let archive = staging.join("download");
+    get(&archive)?;
+    let new = staging.join("new");
+    fs::create_dir_all(&new)?;
+    match &bundle {
+        Some(b) => {
+            // ditto keeps the bundle's signature, symlinks and modes.
+            if !std::process::Command::new("ditto").args(["-x", "-k"]).arg(&archive).arg(&new).status()?.success() {
+                bail!("could not unpack {}", archive.display());
+            }
+            let app = new.join("rsqldev.app");
+            if !app.is_dir() {
+                bail!("the update has no rsqldev.app");
+            }
+            let old = staging.join("old.app");
+            fs::rename(b, &old).with_context(|| format!("cannot replace {}", b.display()))?;
+            if let Err(e) = fs::rename(&app, b) {
+                let _ = fs::rename(&old, b);
+                return Err(e).with_context(|| format!("cannot replace {}", b.display()));
+            }
+        }
+        None => {
+            if zip { unzip(&archive, &new, 1)? } else { untgz(&archive, &new, 1)? }
+            if !new.join(exe.file_name().unwrap()).is_file() {
+                bail!("the update has no {}", exe.file_name().unwrap().to_string_lossy());
+            }
+            for e in fs::read_dir(&new)? {
+                let e = e?;
+                let dst = dir.join(e.file_name());
+                if !e.file_type()?.is_file() || !dst.is_file() {
+                    continue;
+                }
+                // A running exe / loaded DLL cannot be overwritten on Windows, but renamed.
+                let old = staging.join(e.file_name());
+                fs::rename(&dst, &old).with_context(|| format!("cannot replace {}", dst.display()))?;
+                if let Err(e2) = fs::rename(e.path(), &dst) {
+                    let _ = fs::rename(&old, &dst);
+                    return Err(e2).with_context(|| format!("cannot replace {}", dst.display()));
+                }
+            }
+        }
+    }
+    Ok(exe)
+}
+
+/// At start: remove what the last update left behind (old files, the download).
+pub fn cleanup_update() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    for dir in exe.ancestors().skip(1).take(4) {
+        let _ = fs::remove_dir_all(dir.join(UPDATE_DIR));
+    }
 }
 
 /// `latest` is a higher dotted version than `current`.
@@ -208,6 +312,73 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_asset_for_this_platform() {
+        let name = asset_name().unwrap();
+        let json = format!(
+            r#"{{"tag_name":"v0.8.3","assets":[{{"name":"other.zip","digest":"sha256:00","browser_download_url":"u0"}},{{"name":"{name}","digest":"sha256:ab12","browser_download_url":"u1"}}]}}"#
+        );
+        let r = parse_release(&json).unwrap();
+        assert_eq!((r.version.as_str(), r.asset), ("0.8.3", Some(("u1".to_string(), "ab12".to_string()))));
+        // No digest: no update in place.
+        let r = parse_release(&json.replace("sha256:ab12", "")).unwrap();
+        assert!(r.asset.is_none());
+    }
+
+    /// Linux / Windows layout: files named like ones next to the exe are replaced, others
+    /// (install.sh) are not added; the old exe is kept aside for cleanup.
+    #[test]
+    fn update_replaces_files_next_to_exe() {
+        let root = std::env::temp_dir().join(format!("rsqldev-upd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("bin");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rsqldev"), "old").unwrap();
+        fs::write(dir.join("other"), "mine").unwrap();
+        let src = root.join("src/rsqldev-linux-x");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("rsqldev"), "new").unwrap();
+        fs::write(src.join("install.sh"), "x").unwrap();
+        let tgz = root.join("a.tar.gz");
+        let mut t = tar::Builder::new(flate2::write::GzEncoder::new(fs::File::create(&tgz).unwrap(), flate2::Compression::fast()));
+        t.append_dir_all("rsqldev-linux-x", &src).unwrap();
+        t.into_inner().unwrap().finish().unwrap();
+        let exe = swap_in(dir.join("rsqldev"), false, |a| Ok(fs::copy(&tgz, a).map(|_| ())?)).unwrap();
+        assert_eq!(exe, dir.join("rsqldev"));
+        assert_eq!(fs::read_to_string(dir.join("rsqldev")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dir.join("other")).unwrap(), "mine");
+        assert!(!dir.join("install.sh").exists());
+        assert_eq!(fs::read_to_string(dir.join(UPDATE_DIR).join("rsqldev")).unwrap(), "old");
+        // An archive without the exe changes nothing.
+        let bad = swap_in(dir.join("other"), false, |a| Ok(fs::copy(&tgz, a).map(|_| ())?));
+        assert!(bad.is_err() && fs::read_to_string(dir.join("other")).unwrap() == "mine");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// macOS: the whole .app bundle is swapped (ditto zip, as the release builds it).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_swaps_app_bundle() {
+        use std::process::Command;
+        let root = std::env::temp_dir().join(format!("rsqldev-updmac-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mk = |base: &Path, body: &str| {
+            let m = base.join("rsqldev.app/Contents/MacOS");
+            fs::create_dir_all(&m).unwrap();
+            fs::write(m.join("rsqldev"), body).unwrap();
+        };
+        mk(&root.join("Applications"), "old");
+        mk(&root.join("build"), "new");
+        let zip = root.join("u.zip");
+        assert!(Command::new("ditto").args(["-c", "-k", "--keepParent"]).arg(root.join("build/rsqldev.app")).arg(&zip).status().unwrap().success());
+        let exe = root.join("Applications/rsqldev.app/Contents/MacOS/rsqldev");
+        let got = swap_in(exe.clone(), true, |a| Ok(fs::copy(&zip, a).map(|_| ())?)).unwrap();
+        assert_eq!(got, exe);
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "new");
+        assert!(root.join("Applications").join(UPDATE_DIR).join("old.app").is_dir());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn versions() {

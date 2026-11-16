@@ -1435,16 +1435,27 @@ fn check_updates(manual: bool) {
     use rsqldev_core::download;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(download::latest_version().map_err(|e| format!("{e:#}")));
+        let _ = tx.send(download::latest_release().map_err(|e| format!("{e:#}")));
     });
     hub::every_tick(move || {
         let Ok(r) = rx.try_recv() else { return true };
         let cur = env!("CARGO_PKG_VERSION");
         match r {
-            Ok(v) if download::is_newer(&v, cur) => {
+            Ok(r) if download::is_newer(&r.version, cur) => {
+                let v = r.version;
                 app().status(0, &format!("rsqldev {v} is available (you have {cur}): Help ▸ Check for Updates"));
-                if manual && ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nOpen the download page?")) {
-                    ui::open_url(download::DOWNLOAD_PAGE);
+                match r.asset {
+                    _ if !manual => {}
+                    Some((url, sha)) => {
+                        if ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nDownload and install it now? rsqldev restarts; open worksheets are kept and offered on the Start Page.")) {
+                            install_update(v, url, sha);
+                        }
+                    }
+                    None => {
+                        if ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nOpen the download page?")) {
+                            ui::open_url(download::DOWNLOAD_PAGE);
+                        }
+                    }
                 }
             }
             Ok(_) if manual => ui::info(&app().frame, &format!("rsqldev {cur} is the latest version.")),
@@ -1452,6 +1463,55 @@ fn check_updates(manual: bool) {
             _ => {}
         }
         false
+    });
+}
+
+/// Download the release in the background (progress in the status bar), swap it in, restart.
+fn install_update(version: String, url: String, sha: String) {
+    use rsqldev_core::download;
+    enum Msg {
+        Pct(u64),
+        Done(Result<std::path::PathBuf, String>),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t2 = tx.clone();
+        let mut last = u64::MAX;
+        let r = download::self_update(&url, &sha, &mut |done, total| {
+            let pct = total.filter(|t| *t > 0).map_or(0, |t| done * 100 / t);
+            if pct != last {
+                last = pct;
+                let _ = t2.send(Msg::Pct(pct));
+            }
+            true
+        });
+        let _ = tx.send(Msg::Done(r.map_err(|e| format!("{e:#}"))));
+    });
+    hub::every_tick(move || {
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Pct(p)) => app().frame.set_status_text(&format!("Downloading rsqldev {version}… {p}%"), 0),
+                Ok(Msg::Done(Ok(exe))) => {
+                    let a = app();
+                    a.autosave_tick();
+                    a.save_history();
+                    match std::process::Command::new(&exe).spawn() {
+                        Ok(_) => a.frame.close(true),
+                        Err(e) => ui::error(&a.frame, &format!("rsqldev {version} is installed but could not be started: {e}\nPlease restart rsqldev.")),
+                    }
+                    return false;
+                }
+                Ok(Msg::Done(Err(e))) => {
+                    app().status(0, "");
+                    if ui::confirm(&app().frame, &format!("Could not install rsqldev {version}: {e}\n\nOpen the download page?")) {
+                        ui::open_url(download::DOWNLOAD_PAGE);
+                    }
+                    return false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(_) => return false,
+            }
+        }
     });
 }
 
@@ -1843,6 +1903,7 @@ fn main() {
     let prefs0 = config::load_prefs();
     grid::set_null_text(&prefs0.null_display);
     rsqldev_core::lob::cleanup_stale();
+    std::thread::spawn(rsqldev_core::download::cleanup_update);
     let _ = wxdragon::main(move |_| {
         if let Some(a) = wxdragon::app::get_app() {
             a.set_appearance(match prefs0.theme.as_str() {
