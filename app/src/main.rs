@@ -133,6 +133,13 @@ const ID_SEARCH_SOURCE: i32 = ID_HIGHEST + 72;
 const ID_RECENT_OBJS: i32 = ID_HIGHEST + 73;
 const ID_PRINT: i32 = ID_HIGHEST + 74;
 const ID_WORD_WRAP: i32 = ID_HIGHEST + 75;
+const ID_UPDATE_NOW: i32 = ID_HIGHEST + 76;
+const ID_UPDATE_LATER: i32 = ID_HIGHEST + 77;
+
+thread_local! {
+    /// Bar above the tabs offering a newer version found by the start-up check (no dialog).
+    static UPDATE_BAR: std::cell::Cell<Option<InfoBar>> = const { std::cell::Cell::new(None) };
+}
 const ID_DESCRIBE: i32 = ID_HIGHEST + 61;
 
 enum Page {
@@ -1445,7 +1452,7 @@ fn check_updates(manual: bool) {
                 let v = r.version;
                 app().status(0, &format!("rsqldev {v} is available (you have {cur}): Help ▸ Check for Updates"));
                 match r.asset {
-                    _ if !manual => {}
+                    asset if !manual => offer_update(v, cur, asset),
                     Some((url, sha)) => {
                         if ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nDownload and install it now? rsqldev restarts; open worksheets are kept and offered on the Start Page.")) {
                             install_update(v, url, sha);
@@ -1464,6 +1471,24 @@ fn check_updates(manual: bool) {
         }
         false
     });
+}
+
+/// Start-up check found `v`: say so in the bar above the tabs, with Install / Later buttons.
+fn offer_update(v: String, cur: &str, mut asset: Option<(String, String)>) {
+    let Some(bar) = UPDATE_BAR.with(|b| b.get()) else { return };
+    bar.add_button(ID_UPDATE_NOW, if asset.is_some() { "Install and Restart" } else { "Download Page" });
+    bar.add_button(ID_UPDATE_LATER, "Later");
+    let ver = v.clone();
+    bar.on_button(move |e| {
+        bar.dismiss();
+        if e.get_id() == ID_UPDATE_NOW {
+            match asset.take() {
+                Some((url, sha)) => install_update(ver.clone(), url, sha),
+                None => ui::open_url(rsqldev_core::download::DOWNLOAD_PAGE),
+            }
+        }
+    });
+    bar.show_message(&format!("rsqldev {v} is available (you have {cur})."), InfoBarStyle::Information);
 }
 
 /// Download the release in the background (progress in the status bar), swap it in, restart.
@@ -1971,6 +1996,9 @@ fn start(prefs0: config::Prefs) {
         split.split_vertically(&left, &nb, 300);
         split.set_minimum_pane_size(140);
         let s = BoxSizer::builder(Orientation::Vertical).build();
+        let update_bar = InfoBar::builder(&frame).build();
+        UPDATE_BAR.with(|b| b.set(Some(update_bar)));
+        s.add(&update_bar, 0, SizerFlag::Expand, 0);
         s.add(&split, 1, SizerFlag::Expand, 0);
         frame.set_sizer(s, true);
 
