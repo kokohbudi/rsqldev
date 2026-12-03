@@ -319,6 +319,11 @@ fn renderer(ctrl: DataViewCtrl) -> DataViewCustomRenderer {
 
 /// Connections navigator tree: `TreeCtrl`-like API over a DataViewCtrl so rows can
 /// draw grey details and size bars. `Copy`; state lives in a thread-local registry.
+///
+/// One view column: the size bar is drawn at the right edge of column 0, not in a
+/// column of its own. wxDragon 0.9.23 has no column-width API, and every port
+/// stretches only the last column, so a separate size column would leave the names
+/// clipped at a fixed width.
 #[derive(Clone, Copy)]
 pub struct NavTree {
     ctrl: DataViewCtrl,
@@ -632,89 +637,6 @@ impl NavTree {
             e.skip(true);
         });
     }
-}
-
-// spike: removed after the GUI gate (plan Task 3 Step 2)
-pub fn spike(owner: &Frame) {
-    use rsqldev_core::dialect::TABLE;
-    let item = |node: Node, text: &str, detail: &str, icon: String, expandable: bool| Item {
-        node,
-        text: text.into(),
-        detail: detail.into(),
-        icon,
-        colour: None,
-        bold: false,
-        size: None,
-        child_max: 0,
-        expandable,
-    };
-    let f = Frame::builder().with_parent(owner).with_title("NavTree spike").with_size(Size::new(420, 520)).build();
-    let panel = Panel::builder(&f).build();
-    let t = NavTree::builder(&panel);
-    let bar = BoxSizer::builder(Orientation::Horizontal).build();
-    let btn = |label: &str| {
-        let b = Button::builder(&panel).with_label(label).build();
-        bar.add(&b, 0, SizerFlag::All, 2);
-        b
-    };
-    let (collapse_all, collapse, shuffle, reload) = (btn("Collapse all"), btn("Collapse"), btn("Shuffle"), btn("Reload"));
-    let s = BoxSizer::builder(Orientation::Vertical).build();
-    s.add_sizer(&bar, 0, SizerFlag::Expand, 0);
-    s.add(&t.widget(), 1, SizerFlag::Expand, 0);
-    panel.set_sizer(s, true);
-
-    let conn = |n: &str| Node::Conn(n.into());
-    let omni = t.append(t.root(), item(conn("omni_pulsa"), "omni_pulsa", "app@localhost:5432/omni", crate::icons::conn_icon("postgres", false), true)).unwrap();
-    let btr = t.append(t.root(), item(conn("BTR DB"), "BTR DB", "scott@//10.0.0.5:1521/ORCL", crate::icons::conn_icon("oracle", false), true)).unwrap();
-    t.set_colour(btr, Some((0xc8, 0x28, 0x28)), true);
-    t.append(t.root(), item(conn("local.db"), "local.db", "/tmp/local.db", crate::icons::conn_icon("sqlite", false), true));
-    let kind = Node::Kind { conn: "omni_pulsa".into(), owner: "public".into(), kind: TABLE };
-    let tables = t.append(omni, item(kind, "Tables", "", crate::icons::for_kind(TABLE).into(), true)).unwrap();
-    let fill = move || {
-        let sizes = [("customers", Some(64 << 10)), ("orders", Some(128 << 10)), ("order_items", Some(4 << 20)), ("products", Some(3 << 20)), ("events", Some(264 << 20)), ("audit_log", None)];
-        for (name, size) in sizes {
-            let node = Node::Obj { conn: "omni_pulsa".into(), owner: "public".into(), kind: TABLE, name: name.into() };
-            if let Some(i) = t.append(tables, item(node, name, "", "table".into(), true)) {
-                t.set_size(i, size);
-            }
-        }
-    };
-    fill();
-
-    let name = move |i: NavItem| t.text(i).unwrap_or_default();
-    t.on_selection_changed(move || eprintln!("NAVTREE selection {}", t.selection().map(name).unwrap_or_default()));
-    t.on_activated(move |i| eprintln!("NAVTREE activated {}", name(i)));
-    t.on_context_menu(move |i| eprintln!("NAVTREE context {}", name(i)));
-    t.on_set_focus(|| eprintln!("NAVTREE focus"));
-    t.on_expanding(move |i| {
-        eprintln!("NAVTREE expanding {}", name(i));
-        // Lazy load like the navigator: fake children on first expand.
-        if t.children(i).is_empty() {
-            for c in ["ID", "NAME"] {
-                t.append(i, item(Node::Leaf, c, "NUMBER(10)", "column".into(), false));
-            }
-        }
-    });
-    collapse_all.on_click(move |_| t.collapse_all());
-    collapse.on_click(move |_| {
-        if let Some(i) = t.selection() {
-            eprintln!("NAVTREE collapse {} (was expanded: {})", name(i), t.is_expanded(i));
-            t.collapse(i);
-        }
-    });
-    shuffle.on_click(move |_| {
-        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.subsec_nanos() as u64);
-        for (k, c) in t.children(tables).into_iter().enumerate() {
-            t.set_size(c, Some((n >> (k * 3)) % (512 << 20)));
-        }
-        t.set_detail(omni, &format!("app@localhost:5432/omni #{}", n % 100));
-        t.set_colour(omni, n.is_multiple_of(2).then_some((0x20, 0x70, 0xc0)), n.is_multiple_of(3));
-    });
-    reload.on_click(move |_| {
-        t.delete_children(tables);
-        fill();
-    });
-    f.show(true);
 }
 
 #[cfg(test)]
