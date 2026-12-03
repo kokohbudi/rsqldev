@@ -55,14 +55,18 @@ impl Store {
         }
         let id = self.next;
         self.next += 1;
+        let size = item.size.unwrap_or(0);
         let item = Box::new(item);
         self.by_ptr.insert(&*item as *const Item as usize, id);
         self.entries.insert(id, Entry { item, parent: parent.0, children: Vec::new() });
         match self.entries.get_mut(&parent.0) {
-            Some(p) => p.children.push(NavItem(id)),
+            Some(p) => {
+                p.children.push(NavItem(id));
+                // Adding only raises the max: O(1), so bulk adds stay linear.
+                p.item.child_max = p.item.child_max.max(size);
+            }
             None => self.root.push(NavItem(id)),
         }
-        self.recompute_max(parent.0);
         NavItem(id)
     }
 
@@ -146,12 +150,20 @@ impl Store {
     /// Set size and recompute the parent's `child_max`; returns the parent
     /// when it is a real item and its `child_max` changed.
     pub fn set_size(&mut self, it: NavItem, size: Option<u64>) -> Option<NavItem> {
-        let parent = {
-            let e = self.entries.get_mut(&it.0)?;
-            e.item.size = size;
-            e.parent
-        };
-        self.recompute_max(parent).then_some(NavItem(parent))
+        self.set_sizes(&[(it, size)]).pop()
+    }
+
+    /// Batch `set_size` (gone items skipped): one `child_max` recompute per parent;
+    /// returns the real parents whose `child_max` changed.
+    pub fn set_sizes(&mut self, sizes: &[(NavItem, Option<u64>)]) -> Vec<NavItem> {
+        let mut parents = HashSet::new();
+        for &(it, size) in sizes {
+            if let Some(e) = self.entries.get_mut(&it.0) {
+                e.item.size = size;
+                parents.insert(e.parent);
+            }
+        }
+        parents.into_iter().filter(|&p| self.recompute_max(p)).map(NavItem).collect()
     }
 
     /// Recompute `child_max` of a real parent; true when it changed.
@@ -192,6 +204,20 @@ thread_local! {
     static NEXT_TREE: Cell<u32> = const { Cell::new(1) };
 }
 
+/// Live model pointers of `ids` (gone ids skipped).
+fn ptrs(s: &Store, ids: &[NavItem]) -> Vec<*const Item> {
+    ids.iter().filter_map(|&c| s.ptr(c)).map(|p| p as *const Item).collect()
+}
+
+/// Rows to redraw after `Store::set_sizes`: every child of a parent whose
+/// `child_max` changed, plus the other changed items that still exist.
+fn size_rows(s: &Store, sizes: &[(NavItem, Option<u64>)], parents: Vec<NavItem>) -> Vec<NavItem> {
+    let mut rows: Vec<NavItem> = parents.iter().flat_map(|&p| s.children(p).iter().copied()).collect();
+    let redrawn: HashSet<NavItem> = parents.into_iter().collect();
+    rows.extend(sizes.iter().map(|&(it, _)| it).filter(|&it| s.parent(it).is_some_and(|p| !redrawn.contains(&p))));
+    rows
+}
+
 /// Field separator inside the column 0 value.
 const SEP: char = '\u{1f}';
 /// `wxDATAVIEW_CELL_SELECTED`.
@@ -201,7 +227,8 @@ const CELL_SELECTED: i32 = 1;
 fn cell_value(it: &Item, max: u64) -> String {
     let rgb = it.colour.map(|(r, g, b)| format!("{r:02x}{g:02x}{b:02x}")).unwrap_or_default();
     let size = it.size.map(|s| s.to_string()).unwrap_or_default();
-    format!("{}{SEP}{}{SEP}{}{SEP}{rgb}{SEP}{}{SEP}{size}{SEP}{max}", it.icon, it.text, it.detail, it.bold as u8)
+    let clean = |t: &str| t.replace(SEP, " ");
+    format!("{}{SEP}{}{SEP}{}{SEP}{rgb}{SEP}{}{SEP}{size}{SEP}{max}", it.icon, clean(&it.text), clean(&it.detail), it.bold as u8)
 }
 
 struct Row<'a> {
@@ -422,28 +449,33 @@ impl NavTree {
 
     /// Add `item` as the last child of `parent`; None when `parent` is gone.
     pub fn append(&self, parent: NavItem, item: Item) -> Option<NavItem> {
-        let sh = self.shared()?;
-        let (it, pp, cp, siblings) = {
+        self.append_many(parent, vec![item]).pop()
+    }
+
+    /// Add `items` as the last children of `parent` with one view notification;
+    /// empty when `parent` is gone.
+    pub fn append_many(&self, parent: NavItem, items: Vec<Item>) -> Vec<NavItem> {
+        let Some(sh) = self.shared() else { return Vec::new() };
+        let (ids, pp, added, siblings) = {
             let mut s = sh.data.store.borrow_mut();
             if parent.0 != 0 && s.get(parent).is_none() {
-                return None;
+                return Vec::new();
             }
             let max = |s: &Store| s.get(parent).map_or(0, |p| p.child_max);
-            let before = max(&s);
-            let it = s.add(parent, item);
-            // A new largest size rescales every sibling's bar.
-            let siblings: Vec<*const Item> = if max(&s) != before {
-                s.children(parent).iter().filter(|&&c| c != it).filter_map(|&c| s.ptr(c)).map(|p| p as *const Item).collect()
-            } else {
-                Vec::new()
-            };
-            (it, s.ptr(parent).map(|p| p as *const Item), s.ptr(it)? as *const Item, siblings)
+            let (before, old) = (max(&s), s.children(parent).len());
+            let ids: Vec<NavItem> = items.into_iter().map(|i| s.add(parent, i)).collect();
+            // A new largest size rescales the existing siblings' bars.
+            let siblings = if max(&s) != before { ptrs(&s, &s.children(parent)[..old]) } else { Vec::new() };
+            let added = ptrs(&s, &ids);
+            (ids, s.ptr(parent).map(|p| p as *const Item), added, siblings)
         };
-        sh.model.item_added(pp, cp);
+        if !added.is_empty() {
+            sh.model.items_added(pp, &added);
+        }
         if !siblings.is_empty() {
             sh.model.items_changed(&siblings);
         }
-        Some(it)
+        ids
     }
 
     pub fn delete_all(&self) {
@@ -526,25 +558,28 @@ impl NavTree {
 
     /// Set the size bar; redraws all siblings when the largest size changes.
     pub fn set_size(&self, it: NavItem, size: Option<u64>) {
-        let Some(sh) = self.shared() else { return };
-        let rows: Vec<*const Item> = {
-            let mut s = sh.data.store.borrow_mut();
-            if s.get(it).is_none() {
-                return;
-            }
-            let rows = match s.set_size(it, size) {
-                Some(p) => s.children(p).to_vec(),
-                None => vec![it],
-            };
-            rows.iter().filter_map(|&c| s.ptr(c)).map(|p| p as *const Item).collect()
-        };
-        sh.model.items_changed(&rows);
+        self.set_sizes(&[(it, size)]);
     }
 
+    /// Batch `set_size` with one view notification: all children of parents whose
+    /// largest size changed, else just the changed items.
+    pub fn set_sizes(&self, sizes: &[(NavItem, Option<u64>)]) {
+        let Some(sh) = self.shared() else { return };
+        let rows = {
+            let mut s = sh.data.store.borrow_mut();
+            let parents = s.set_sizes(sizes);
+            ptrs(&s, &size_rows(&s, sizes, parents))
+        };
+        if !rows.is_empty() {
+            sh.model.items_changed(&rows);
+        }
+    }
+
+    /// The expanded set follows from the ItemExpanded event.
     pub fn expand(&self, it: NavItem) {
-        let (Some(sh), Some(i)) = (self.shared(), self.dv_item(it)) else { return };
-        self.ctrl.expand(&i);
-        sh.expanded.borrow_mut().insert(it);
+        if let Some(i) = self.dv_item(it) {
+            self.ctrl.expand(&i);
+        }
     }
 
     /// wxDragon has no Collapse: the view is told the item left (hidden from the
@@ -714,6 +749,33 @@ mod tests {
         let r = parse_cell(&v).unwrap();
         assert_eq!((r.colour, r.bold, r.size, r.max, r.detail), (None, false, 0, 0, ""));
         assert!(parse_cell("").is_none());
+        let mut it = item("a\u{1f}b", None);
+        it.detail = "c\u{1f}d".into();
+        let v = cell_value(&it, 0);
+        let r = parse_cell(&v).unwrap();
+        assert_eq!((r.text, r.detail), ("a b", "c d"));
+    }
+
+    #[test]
+    fn store_set_sizes_batch() {
+        let mut s = Store::new();
+        let f = s.add(NavItem(0), item("F", None));
+        let g = s.add(NavItem(0), item("G", None));
+        let a = s.add(f, item("a", Some(10)));
+        let b = s.add(f, item("b", Some(20)));
+        let c = s.add(g, item("c", Some(5)));
+        let gone = s.add(g, item("gone", None));
+        s.delete(gone);
+        // f's max rises, g's max stays 5 (c unchanged, d below it), gone id skipped.
+        let d = s.add(g, item("d", Some(1)));
+        let sizes = [(a, Some(30)), (d, Some(2)), (gone, Some(99))];
+        let parents = s.set_sizes(&sizes);
+        assert_eq!(parents, vec![f]);
+        assert_eq!(s.get(f).unwrap().child_max, 30);
+        assert_eq!(s.get(g).unwrap().child_max, 5);
+        // Redraw all of f's children, only d under g, nothing for the gone id.
+        assert_eq!(size_rows(&s, &sizes, parents), vec![a, b, d]);
+        assert!(s.set_sizes(&[(c, Some(5))]).is_empty()); // max unchanged
     }
 
     #[test]
