@@ -54,6 +54,7 @@ impl Store {
             Some(p) => p.children.push(NavItem(id)),
             None => self.root.push(NavItem(id)),
         }
+        self.recompute_max(parent.0);
         NavItem(id)
     }
 
@@ -97,6 +98,7 @@ impl Store {
             Some(p) => p.children.retain(|&c| c != it),
             None => self.root.retain(|&c| c != it),
         }
+        self.recompute_max(parent);
         out
     }
 
@@ -134,20 +136,17 @@ impl Store {
             e.item.size = size;
             e.parent
         };
-        let max = self
-            .entries
-            .get(&parent)?
-            .children
-            .iter()
-            .map(|c| self.entries[&c.0].item.size.unwrap_or(0))
-            .max()
-            .unwrap_or(0);
-        let p = self.entries.get_mut(&parent)?;
-        if p.item.child_max == max {
-            return None;
-        }
+        self.recompute_max(parent).then_some(NavItem(parent))
+    }
+
+    /// Recompute `child_max` of a real parent; true when it changed.
+    fn recompute_max(&mut self, parent: u64) -> bool {
+        let Some(p) = self.entries.get(&parent) else { return false };
+        let max = p.children.iter().map(|c| self.entries[&c.0].item.size.unwrap_or(0)).max().unwrap_or(0);
+        let p = self.entries.get_mut(&parent).unwrap();
+        let changed = p.item.child_max != max;
         p.item.child_max = max;
-        Some(NavItem(parent))
+        changed
     }
 }
 
@@ -207,5 +206,18 @@ mod tests {
         s.delete(a);
         assert!(s.delete_children(a).is_empty());
         assert!(s.children(a).is_empty());
+    }
+
+    #[test]
+    fn store_child_max_add_delete() {
+        let mut s = Store::new();
+        let f = s.add(NavItem(0), item("F", None));
+        let a = s.add(f, item("a", Some(10)));
+        assert_eq!(s.get(f).unwrap().child_max, 10);
+        let b = s.add(f, item("b", Some(50)));
+        assert_eq!(s.get(f).unwrap().child_max, 50);
+        assert_eq!(s.set_size(a, Some(20)), None); // max unchanged
+        s.delete(b);
+        assert_eq!(s.get(f).unwrap().child_max, 20);
     }
 }
