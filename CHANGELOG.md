@@ -1,29 +1,16 @@
 # Changelog
 
-## v0.8.5-rc2 — 2026-12-03
-
-Test release (pre-release): only pre-release builds are offered it.
-
-### Bug fixes
-- Windows / Linux: the **+**, **-** and **\*** keys expand and collapse tree items again (type-to-find no longer takes them).
-- A folder that finishes loading after you collapsed its connection no longer opens the connection again.
-- Table sizes also show when the same schema appears twice in the tree (own schema and under Other Users).
-- A right-click released outside the tree no longer stops the next click from opening the preview tab.
-
-## v0.8.5-rc1 — 2026-12-03
-
-Test release (pre-release): only pre-release builds are offered it.
+## v0.9.0 — 2026-12-03
 
 ### Features
-- **Version update dialog**: when a newer version is out, rsqldev shows the current and new version, its release notes and **Details…** / **Close** / **Upgrade…**. Upgrade downloads, verifies, installs and restarts. Close stops the start-up reminder for that version; Help ▸ Check for Updates still shows it.
+- **Version update dialog**: when a newer version is out, rsqldev shows the current and new version with its date, the release notes and **Details…** / **Close** / **Upgrade…**. Upgrade downloads the new version for your computer, verifies it, installs it and restarts rsqldev. Close stops the start-up reminder for that version; Help ▸ Check for Updates still shows it.
 - Connections tree shows each connection's details (user@host) in grey after its name, DBeaver style.
-- Tables folders show each table's storage size with a bar relative to the largest table (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, ClickHouse). One query per schema, loaded after the list; turn it off in Preferences (**Show table sizes in the Connections tree**).
-- Type a table's name in the Connections tree to jump to it.
+- **Table sizes** in Tables folders: each table's storage size with a bar relative to the largest table in the folder (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, ClickHouse). One query per schema, loaded after the list; turn it off in Preferences (**Show table sizes in the Connections tree**).
+- Type a name in the Connections tree to jump to it.
 - Connection dialog: **Database Type** is a native dropdown, and the dialog grows to fit Oracle's options.
 
 ### Bug fixes
 - Cancelling the password prompt (or a failed connect) while expanding a connection no longer leaves it stuck on "Loading…"; expanding again retries.
-- Windows / Linux: expanding a folder no longer closes it again when its contents arrive; large schemas fill without freezing.
 
 ## v0.8.4 — 2026-12-03
 
