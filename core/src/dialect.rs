@@ -393,6 +393,18 @@ pub fn schemas_sql(db: Db) -> &'static str {
     }
 }
 
+/// Databases on the server, for the connection dialog's Database dropdown. None = the engine
+/// has no such pick (Oracle uses SID / service, file engines a path).
+pub fn databases_sql(db: Db) -> Option<&'static str> {
+    Some(match db {
+        Db::Postgres => "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY 1",
+        Db::Mysql => "SELECT schema_name FROM information_schema.schemata ORDER BY 1",
+        Db::Mssql => "SELECT name FROM sys.databases ORDER BY name",
+        Db::Clickhouse => "SELECT name FROM system.databases ORDER BY name",
+        Db::Oracle | Db::Sqlite | Db::Duckdb => return None,
+    })
+}
+
 pub fn current_schema_sql(db: Db) -> &'static str {
     match db {
         Db::Oracle => "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual",
@@ -1237,6 +1249,16 @@ pub fn order_by(db: Db, keys: &[SortKey]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn databases_dropdown_only_for_server_engines() {
+        for db in [Db::Postgres, Db::Mysql, Db::Mssql, Db::Clickhouse] {
+            assert!(databases_sql(db).is_some(), "{db:?}");
+        }
+        for db in [Db::Oracle, Db::Sqlite, Db::Duckdb] {
+            assert!(databases_sql(db).is_none(), "{db:?}");
+        }
+    }
 
     #[test]
     fn plan_tree_like_sql_developer() {

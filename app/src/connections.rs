@@ -912,7 +912,8 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     let sid = text();
     let r_svc = RadioButton::builder(&dlg).with_label("Service name").build();
     let svc = text();
-    let db = text();
+    // Editable: typed by hand, or picked from the server's list once Test succeeds.
+    let db = ComboBox::builder(&dlg).build();
     let file = text();
     let browse = Button::builder(&dlg).with_label("Browse…").build();
     // TNS: aliases from tnsnames.ora to pick, or a typed alias / full descriptor.
@@ -1097,10 +1098,31 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
         status.set_label("Status : Testing…");
         let conn = Conn::open(read(), pw.get_value(), crate::app().prefs());
         *tc.borrow_mut() = Some(conn.clone());
-        let tc2 = tc.clone();
+        let (tc2, c2) = (tc.clone(), conn.clone());
         Conn::when_ready(&conn, move |r| {
+            let conn = c2;
             match r {
-                Ok(()) => status.set_label("Status : Success"),
+                Ok(()) => {
+                    status.set_label("Status : Success");
+                    // Fill the Database dropdown (HeidiSQL style); the test session lives until it answers.
+                    let Some(sql) = dialect::databases_sql(conn.borrow().kind) else { return drop(tc2.borrow_mut().take()) };
+                    let tc3 = tc2.clone();
+                    Conn::meta_query(&conn, sql, move |r| {
+                        if let Ok(r) = r {
+                            if dlg.is_valid() {
+                                let typed = db.get_value();
+                                db.clear();
+                                for name in r.rows.iter().filter_map(|row| row.first().cloned().flatten()) {
+                                    db.append(&name);
+                                }
+                                db.set_value(&typed);
+                                status.set_label(&format!("Status : Success - {} databases", r.rows.len()));
+                            }
+                        }
+                        tc3.borrow_mut().take();
+                    });
+                    return;
+                }
                 Err(f) => {
                     status.set_label(&format!("Status : Failure - {}", f.error.lines().next().unwrap_or("")));
                     if let Some(d) = f.missing_driver.as_deref().and_then(registry::find) {
