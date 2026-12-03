@@ -34,7 +34,42 @@ fn rgb(c: u32) -> (u8, u8, u8) {
 thread_local! {
     /// Oracle size query per connection name: false once dba_segments failed (absent = try it).
     static DBA: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    /// (connection, owner) with a size query queued: repeated Refresh must not pile more
+    /// onto the serial metadata lane.
+    static SIZING: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
 }
+
+/// A `SIZING` entry, removed when dropped: after the reply, or with a callback that never
+/// runs (connection closed meanwhile).
+struct Sizing((String, String));
+
+impl Sizing {
+    /// None when a size query for `key` is already queued.
+    fn start(key: (String, String)) -> Option<Sizing> {
+        SIZING.with(|s| s.borrow_mut().insert(key.clone())).then_some(Sizing(key))
+    }
+}
+
+impl Drop for Sizing {
+    fn drop(&mut self) {
+        let _ = SIZING.try_with(|s| s.borrow_mut().remove(&self.0));
+    }
+}
+
+/// Run `f` on the next UI tick: tree rebuilds must not run inside the view's own expand
+/// handling (they delete the item being expanded).
+fn later(f: impl FnOnce() + 'static) {
+    let mut f = Some(f);
+    crate::hub::every_tick(move || {
+        if let Some(f) = f.take() {
+            f();
+        }
+        false
+    });
+}
+
+/// Rows of a load, handed over once all of them are in (see `Navigator::load`).
+type Done = Box<dyn FnOnce(Vec<Item>)>;
 
 /// Map (name, bytes) rows onto a folder's children by object name (not label); children
 /// without a row, non-objects and unparsable byte counts get None.
@@ -206,16 +241,9 @@ impl Navigator {
                 nav.refresh(i);
             }
         });
-        tree.on_expanding(move |i| nav.expanding(i));
-        tree.on_activated(move |i| nav.activated(i));
-        tree.on_context_menu(move |i| {
-            // Right-click does not select the row on macOS.
-            crate::copy::quietly(|| tree.select(i));
-            nav.context_menu(i);
-        });
         // Ctrl+C / Cmd+C copies the selected node's name (connection, table, column, ...), not
-        // the drawn label. Registered on focus and on the user's selecting; rebuilds from code
-        // run quietly.
+        // the drawn label. Registered on focus, selecting, activating and the context menu
+        // (Windows: focus events may not arrive); rebuilds from code run quietly.
         let copy_target = move || {
             crate::copy::set(move || {
                 if !tree.is_valid() {
@@ -232,10 +260,23 @@ impl Navigator {
             })
         };
         tree.on_set_focus(copy_target);
+        tree.on_expanding(move |i| nav.expanding(i));
+        tree.on_activated(move |i| {
+            copy_target();
+            nav.activated(i)
+        });
+        tree.on_context_menu(move |i| {
+            // Right-click does not select the row on macOS.
+            crate::copy::quietly(|| tree.select(i));
+            copy_target();
+            nav.context_menu(i);
+        });
         tree.on_selection_changed(move || {
             copy_target();
-            // Single click (or arrow keys) shows the object in the reusable preview tab.
-            if crate::copy::is_quiet() {
+            // Single click (or arrow keys) shows the object in the reusable preview tab; a
+            // right-click selecting the row (Windows) opens the context menu only.
+            let right = tree.take_right_click();
+            if crate::copy::is_quiet() || right {
                 return;
             }
             if let Some(Node::Obj { conn, owner, kind, name }) = tree.selection().map(|i| tree.node(i)) {
@@ -273,6 +314,9 @@ impl Navigator {
             v
         };
         let (mut at, mut step) = (self.tree.root(), 0usize);
+        // Expanded once per row: a cancelled or failed connect collapses it again, and asking
+        // for the password over and over would be worse than giving up.
+        let mut asked: Option<NavItem> = None;
         let start = std::time::Instant::now();
         crate::hub::every_tick(move || {
             if !nav.tree.is_valid() || start.elapsed().as_secs() > 15 {
@@ -286,6 +330,10 @@ impl Navigator {
             }
             if nav.first_child_is_loading(at) || (nav.tree.is_expandable(at) && nav.tree.children(at).is_empty() && !nav.tree.is_expanded(at)) {
                 if !nav.tree.is_expanded(at) {
+                    if asked == Some(at) {
+                        return false;
+                    }
+                    asked = Some(at);
                     nav.tree.expand(at);
                 }
                 return true;
@@ -426,6 +474,14 @@ impl Navigator {
     }
 
     fn expanding(&self, i: NavItem) {
+        // A schema's folders need no query: added at once, while the view is about to open it.
+        if let Node::Schema { conn, owner } = self.tree.node(i) {
+            if let (true, Some(c)) = (self.tree.children(i).is_empty(), crate::app().open_conn(&conn)) {
+                let kind = c.borrow().kind;
+                self.tree.append_many(i, Self::folder_items(&conn, &owner, kind));
+            }
+            return;
+        }
         // Not loaded yet: no children (rows added in bulk) or the Loading placeholder.
         if self.tree.children(i).is_empty() {
             if matches!(self.tree.node(i), Node::Folder | Node::Leaf | Node::Loading) {
@@ -437,34 +493,34 @@ impl Navigator {
         }
         let nav = *self;
         match self.tree.node(i) {
-            Node::Conn(name) => crate::app().connect(&name.clone(), move |c| {
-                let owner = c.borrow().schema.clone();
-                crate::copy::quietly(|| {
-                    nav.tree.delete_children(i);
+            // An open connection answers at once, inside this expand handler: rebuild later.
+            Node::Conn(name) => crate::app().try_connect(&name.clone(), move |c| {
+                later(move || {
+                    if nav.tree.parent(i).is_none() {
+                        return;
+                    }
+                    let Some(c) = c else {
+                        // Cancelled or failed: closed again, Loading kept, so the next expand
+                        // connects again.
+                        return nav.collapse(i);
+                    };
+                    let (owner, kind) = (c.borrow().schema.clone(), c.borrow().kind);
+                    let mut items = Self::folder_items(&name, &owner, kind);
+                    items.push(Self::item(dialect::schemas_label(kind), Node::Schemas { conn: name.clone() }, true));
                     nav.set_conn_icon(i, &name, true);
-                    nav.add_folders(i, &name, &owner, c.borrow().kind);
-                    nav.add(i, dialect::schemas_label(c.borrow().kind), Node::Schemas { conn: name.clone() }, true);
+                    nav.fill(i, items);
                     nav.tree.expand(i);
                 });
             }),
-            Node::Schema { conn, owner } => {
-                if let Some(c) = crate::app().open_conn(&conn) {
-                    let kind = c.borrow().kind;
-                    self.tree.delete_children(i);
-                    self.add_folders(i, &conn, &owner, kind);
-                }
-            }
-            Node::Schemas { conn } => self.load(i, &conn.clone(), None, move |nav, item, _, rows| {
-                let items = rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).map(|o| Self::item(&o, Node::Schema { conn: conn.clone(), owner: o.clone() }, true)).collect();
-                nav.tree.append_many(item, items);
-                true
+            Node::Schemas { conn } => self.load(i, &conn.clone(), None, move |_, rows, done| {
+                done(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).map(|o| Self::item(&o, Node::Schema { conn: conn.clone(), owner: o.clone() }, true)).collect())
             }),
             Node::Kind { conn, owner, kind } => {
                 let c = crate::app().open_conn(&conn);
                 let db = c.map(|c| c.borrow().kind).unwrap_or(Kind::Sqlite);
                 let sql = dialect::list_sql(db, kind, &owner);
                 let pat = filter_of(&conn, &owner, kind);
-                self.load(i, &conn.clone(), sql, move |nav, item, db, rows| {
+                self.load(i, &conn.clone(), sql, move |db, rows, done| {
                     let expandable = dialect::children_sql(db, kind).is_some() || dialect::extra_children_sql(db, kind).is_some();
                     let red = rgb(crate::theme::p().invalid);
                     let mut items = Vec::with_capacity(rows.len());
@@ -484,137 +540,132 @@ impl Navigator {
                         }
                         items.push(it);
                     }
-                    // ponytail: generic wx (Windows) re-queries children per insert under an open
-                    // parent, O(n²) for huge folders; fill while collapsed if that bites.
-                    nav.tree.append_many(item, items);
+                    done(items);
                     if kind == dialect::TABLE && crate::app().prefs().nav_sizes {
-                        nav.load_sizes(item, &conn, &owner);
+                        nav.load_sizes(i, &conn, &owner);
                     }
-                    true
                 });
             }
             Node::Obj { conn, owner, kind, name } => {
                 let c = crate::app().open_conn(&conn);
                 let db = c.map(|c| c.borrow().kind).unwrap_or(Kind::Sqlite);
                 let extra = dialect::extra_children_sql(db, kind).map(|s| dialect::fill(db, s, &owner, &name));
-                let leaves = |nav: &Navigator, item: NavItem, rows: Vec<Vec<rsqldev_core::Cell>>| {
-                    let items = rows
-                        .into_iter()
+                let leaves = |rows: Vec<Vec<rsqldev_core::Cell>>| -> Vec<Item> {
+                    rows.into_iter()
                         .map(|r| {
                             let name = r.first().cloned().flatten().unwrap_or_default();
                             let detail = r.get(1).cloned().flatten().unwrap_or_default();
                             let text = if detail.trim().is_empty() { name } else { format!("{name} ({})", detail.trim().to_uppercase()) };
                             Self::item(&text, Node::Leaf, false)
                         })
-                        .collect();
-                    nav.tree.append_many(item, items);
+                        .collect()
                 };
-                // Columns first (if any), then members / arguments / partitions.
+                // Columns first (if any), then members / arguments / partitions: one fill
+                // once both are in.
                 match dialect::children_sql(db, kind).map(|s| dialect::fill(db, &s, &owner, &name)) {
-                    Some(cols) => self.load(i, &conn.clone(), Some(cols), move |nav, item, _, rows| {
-                        leaves(nav, item, rows);
-                        let (Some(extra), Some(c)) = (extra, crate::app().open_conn(&conn)) else { return true };
-                        let nav = *nav;
-                        // Emptiness is decided once the extra rows are in.
+                    Some(cols) => self.load(i, &conn.clone(), Some(cols), move |_, rows, done| {
+                        let mut items = leaves(rows);
+                        let (Some(extra), Some(c)) = (extra, crate::app().open_conn(&conn)) else { return done(items) };
                         Conn::meta_query(&c, &extra, move |r| {
-                            crate::copy::quietly(|| {
-                                if let Ok(r) = r {
-                                    leaves(&nav, item, r.rows);
-                                }
-                                nav.settle(item);
-                            });
+                            if let Ok(r) = r {
+                                items.extend(leaves(r.rows));
+                            }
+                            done(items);
                         });
-                        false
                     }),
-                    None => self.load(i, &conn, extra, move |nav, item, _, rows| {
-                        leaves(nav, item, rows);
-                        true
-                    }),
+                    None => self.load(i, &conn, extra, move |_, rows, done| done(leaves(rows))),
                 }
             }
             _ => {}
         }
     }
 
-    fn add_folders(&self, parent: NavItem, conn: &str, owner: &str, kind: Kind) {
-        let items = dialect::folders(kind)
+    /// The object folders (Tables, Views, …) of `owner`.
+    fn folder_items(conn: &str, owner: &str, kind: Kind) -> Vec<Item> {
+        dialect::folders(kind)
             .iter()
             .map(|&(label, k)| {
                 let text = if filter_of(conn, owner, k).is_some() { format!("{label} (Filtered)") } else { label.to_string() };
                 Self::item(&text, Node::Kind { conn: conn.into(), owner: owner.into(), kind: k }, true)
             })
-            .collect();
-        self.tree.append_many(parent, items);
+            .collect()
     }
 
-    /// Run a metadata query and replace the Loading placeholder with `fill`'s children.
-    /// `fill` returns false when more children are still coming (it settles `i` itself).
-    fn load(&self, i: NavItem, conn: &str, sql: Option<String>, fill: impl FnOnce(&Navigator, NavItem, Kind, Vec<Vec<rsqldev_core::Cell>>) -> bool + 'static) {
+    /// Replace `i`'s children (the Loading placeholder) with `items` in one bulk update,
+    /// keeping a selection inside `i`; no children drop the expander.
+    fn fill(&self, i: NavItem, items: Vec<Item>) {
+        self.keeping_selection(i, || {
+            self.tree.replace_children(i, items);
+        });
+        self.settle(i);
+    }
+
+    /// Run a metadata query; `fill` turns its rows into `i`'s children and hands them to
+    /// `done`, at once or after a further query.
+    fn load(&self, i: NavItem, conn: &str, sql: Option<String>, fill: impl FnOnce(Kind, Vec<Vec<rsqldev_core::Cell>>, Done) + 'static) {
         let Some(c) = crate::app().open_conn(conn) else { return };
         let kind = c.borrow().kind;
         let sql = sql.unwrap_or_else(|| dialect::schemas_sql(kind).to_string());
         let nav = *self;
         Conn::meta_query(&c, &sql, move |r| {
-            crate::copy::quietly(|| {
-                nav.tree.delete_children(i);
-                let settled = match r {
-                    Ok(r) => fill(&nav, i, kind, r.rows),
-                    Err(e) => {
-                        nav.add(i, &format!("Error: {e}"), Node::Leaf, false);
-                        true
-                    }
-                };
-                if settled {
-                    nav.settle(i);
-                }
-            });
+            let done: Done = Box::new(move |items| nav.fill(i, items));
+            match r {
+                Ok(r) => fill(kind, r.rows, done),
+                Err(e) => done(vec![Self::item(&format!("Error: {e}"), Node::Leaf, false)]),
+            }
         });
     }
 
     /// Tables folder `i` is filled: one size query for the schema, then the bars. Errors show
-    /// nothing. Oracle tries dba_segments once per connection, else user_segments (own schema).
+    /// nothing. Oracle tries dba_segments once per connection, else user_segments (login
+    /// user's tables only: the query returns nothing for other schemas). Skipped while one
+    /// for the same schema is queued.
     fn load_sizes(&self, i: NavItem, conn: &str, owner: &str) {
         if self.tree.children(i).is_empty() {
             return;
         }
         let Some(c) = crate::app().open_conn(conn) else { return };
         let db = c.borrow().kind;
-        let oracle = db == Kind::Oracle;
-        let dba = oracle && DBA.with(|d| d.borrow().get(conn).copied().unwrap_or(true));
-        // user_segments lists the login schema only: no bars for other schemas.
-        if oracle && !dba && !c.borrow().schema.eq_ignore_ascii_case(owner) {
-            return;
-        }
+        let dba = db == Kind::Oracle && DBA.with(|d| d.borrow().get(conn).copied().unwrap_or(true));
         let Some(tpl) = dialect::sizes_sql(db, dba) else { return };
+        let Some(guard) = Sizing::start((conn.to_string(), owner.to_string())) else { return };
         let sql = dialect::fill(db, tpl, owner, "");
         let nav = *self;
         let (conn, owner) = (conn.to_string(), owner.to_string());
-        Conn::meta_query(&c, &sql, move |r| match r {
-            Ok(r) => {
-                if nav.tree.parent(i).is_none() {
-                    return;
+        Conn::meta_query(&c, &sql, move |r| {
+            drop(guard);
+            match r {
+                Ok(r) => {
+                    if nav.tree.parent(i).is_none() {
+                        return;
+                    }
+                    let kids: Vec<(NavItem, Node)> = nav.tree.children(i).into_iter().map(|k| (k, nav.tree.node(k))).collect();
+                    nav.tree.set_sizes(&sizes_by_name(&kids, &r.rows));
                 }
-                let kids: Vec<(NavItem, Node)> = nav.tree.children(i).into_iter().map(|k| (k, nav.tree.node(k))).collect();
-                nav.tree.set_sizes(&sizes_by_name(&kids, &r.rows));
-            }
-            Err(_) if dba => {
-                DBA.with(|d| d.borrow_mut().insert(conn.clone(), false));
-                if nav.tree.parent(i).is_some() {
-                    nav.load_sizes(i, &conn, &owner);
+                // ponytail: any error (not only ORA-00942 / ORA-01031) turns dba_segments off for
+                // the session; upgrade = flip only on those two codes.
+                Err(_) if dba => {
+                    DBA.with(|d| d.borrow_mut().insert(conn.clone(), false));
+                    if nav.tree.parent(i).is_some() {
+                        nav.load_sizes(i, &conn, &owner);
+                    }
                 }
+                Err(_) => {}
             }
-            Err(_) => {}
         });
     }
 
     pub fn refresh(&self, i: NavItem) {
         match self.tree.node(i) {
-            Node::Conn(_) | Node::Schemas { .. } | Node::Schema { .. } | Node::Kind { .. } | Node::Obj { .. } => {
+            n @ (Node::Conn(_) | Node::Schemas { .. } | Node::Schema { .. } | Node::Kind { .. } | Node::Obj { .. }) => {
                 self.collapse(i);
                 // An empty load dropped the expander: back for the reload.
                 self.keeping_selection(i, || self.tree.set_expandable(i, true));
                 self.tree.delete_children(i);
-                self.add_loading(i);
+                // A schema's folders come without a query (see `expanding`).
+                if !matches!(n, Node::Schema { .. }) {
+                    self.add_loading(i);
+                }
                 self.tree.expand(i);
             }
             _ => {}

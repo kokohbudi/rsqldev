@@ -554,29 +554,36 @@ impl App {
         self.connect_with(name, None, f)
     }
 
-    fn connect_with(&self, name: &str, pw: Option<String>, f: impl FnOnce(ConnRef) + 'static) {
-        self.connect_full(name, pw, None, f)
+    /// `connect`, but `f` also hears about failure: None after a cancelled password
+    /// prompt or a failed login (the error was already shown; a cancel shows nothing).
+    pub fn try_connect(&self, name: &str, f: impl FnOnce(Option<ConnRef>) + 'static) {
+        self.connect_full(name, None, None, f)
     }
 
-    /// `new_pw`: Oracle password change on login (expired password).
-    fn connect_full(&self, name: &str, pw: Option<String>, new_pw: Option<String>, f: impl FnOnce(ConnRef) + 'static) {
+    fn connect_with(&self, name: &str, pw: Option<String>, f: impl FnOnce(ConnRef) + 'static) {
+        self.connect_full(name, pw, None, move |c| {
+            if let Some(c) = c {
+                f(c)
+            }
+        })
+    }
+
+    /// `new_pw`: Oracle password change on login (expired password). `f` gets None when
+    /// the connection did not come up.
+    fn connect_full(&self, name: &str, pw: Option<String>, new_pw: Option<String>, f: impl FnOnce(Option<ConnRef>) + 'static) {
         let existing = self.open.borrow().get(name).cloned();
         if let Some(c) = existing.filter(|c| !c.borrow().failed()) {
             let c2 = c.clone();
-            return Conn::when_ready(&c, move |r| {
-                if r.is_ok() {
-                    f(c2)
-                }
-            });
+            return Conn::when_ready(&c, move |r| f(r.is_ok().then_some(c2)));
         }
-        let Some(mut cfg) = self.conns.borrow().iter().find(|c| c.name == name).cloned() else { return };
+        let Some(mut cfg) = self.conns.borrow().iter().find(|c| c.name == name).cloned() else { return f(None) };
         let file = registry::find(&cfg.driver).is_some_and(|d| d.backend.is_file());
         let pw = match pw.or_else(|| cfg.save_password.then(|| config::get_password(name)).flatten()) {
             Some(p) => p,
             None if file => String::new(),
             None => match ui::ask_password(&self.frame, &format!("Password for {}@{}:", cfg.user, cfg.name)) {
                 Some(p) => p,
-                None => return,
+                None => return f(None),
             },
         };
         self.frame.set_status_text(&format!("Connecting to {name}…"), 0);
@@ -602,7 +609,7 @@ impl App {
                         app.status(0, &format!("Password of {name} changed"));
                     }
                     run_startup(&c2, &startup);
-                    f(c2)
+                    f(Some(c2))
                 }
                 Err(fail) => {
                     app.open.borrow_mut().remove(&name);
@@ -610,18 +617,24 @@ impl App {
                     match fail.missing_driver.as_deref().and_then(registry::find) {
                         Some(d) => driver_manager::download_with_progress(&app.frame, d, move |ok| {
                             if ok {
-                                crate::app().connect_with(&name, Some(pw), f);
+                                crate::app().connect_full(&name, Some(pw), None, f);
+                            } else {
+                                f(None)
                             }
                         }),
                         // Oracle expired password: ask for a new one and log in with it.
                         None if fail.error.contains("ORA-28001") => {
-                            let Some(np) = ui::ask_password(&app.frame, &format!("The password of {name} has expired.\n\nNew password:")) else { return };
+                            let Some(np) = ui::ask_password(&app.frame, &format!("The password of {name} has expired.\n\nNew password:")) else { return f(None) };
                             if ui::ask_password(&app.frame, "Confirm the new password:").as_deref() != Some(np.as_str()) {
-                                return ui::error(&app.frame, "The passwords differ; the password was not changed.");
+                                ui::error(&app.frame, "The passwords differ; the password was not changed.");
+                                return f(None);
                             }
                             crate::app().connect_full(&name, Some(pw), Some(np), f);
                         }
-                        None => ui::error(&app.frame, &format!("Connection \"{name}\" failed:\n\n{}", fail.error)),
+                        None => {
+                            ui::error(&app.frame, &format!("Connection \"{name}\" failed:\n\n{}", fail.error));
+                            f(None)
+                        }
                     }
                 }
             }

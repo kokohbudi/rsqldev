@@ -5,6 +5,7 @@ use crate::theme::{c, p};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 use wxdragon::prelude::*;
 use wxdragon::RenderContext;
 
@@ -129,6 +130,12 @@ impl Store {
         out
     }
 
+    /// Replace all descendants of `it` with `items`: (new child ids, removed ids).
+    pub fn replace_children(&mut self, it: NavItem, items: Vec<Item>) -> (Vec<NavItem>, Vec<NavItem>) {
+        let gone = self.delete_children(it);
+        (items.into_iter().map(|i| self.add(it, i)).collect(), gone)
+    }
+
     pub fn clear(&mut self) {
         self.graveyard.extend(self.entries.drain().map(|(_, e)| e.item));
         self.by_ptr.clear();
@@ -182,8 +189,10 @@ impl Store {
 /// `borrow_mut` while notifying the model (wx calls back synchronously).
 struct Data {
     store: RefCell<Store>,
-    /// `collapse`: item the view must not see between its delete and re-add (0 = none).
+    /// `readd`: item the view must not see between its delete and re-add (0 = none).
     hidden: Cell<u64>,
+    /// Nesting of mutating calls (`mutating`): only the outermost purges the graveyard.
+    depth: Cell<u32>,
 }
 
 struct Shared {
@@ -191,7 +200,39 @@ struct Shared {
     model: CustomDataViewTreeModel,
     /// Tracked from expanded / collapsed events (wxDragon has no IsExpanded).
     expanded: RefCell<HashSet<NavItem>>,
+    /// Generic port (Windows): a right button press is selecting the row.
+    right_click: Cell<bool>,
+    /// Type-to-find prefix and when its last key came.
+    find: RefCell<(String, Instant)>,
+    /// `on_selection_changed` handler, also run by type-to-find.
+    on_sel: RefCell<Option<Rc<dyn Fn()>>>,
 }
+
+/// Run `f`, which notifies the view; removed items are freed only after the outermost
+/// such call, so a handler that mutates the tree from inside a notification cannot free
+/// items an outer notification still uses.
+fn mutating<R>(sh: &Shared, f: impl FnOnce() -> R) -> R {
+    let d = &sh.data.depth;
+    d.set(d.get() + 1);
+    let r = f();
+    d.set(d.get() - 1);
+    if d.get() == 0 {
+        sh.data.store.borrow_mut().purge();
+    }
+    r
+}
+
+/// Index of the first of `names` from `start` on (wrapping) that starts with `prefix`,
+/// ignoring case.
+fn find_prefix(names: &[String], start: usize, prefix: &str) -> Option<usize> {
+    let p = prefix.to_lowercase();
+    let n = names.len();
+    (0..n).map(|k| (start + k) % n).find(|&i| names[i].to_lowercase().starts_with(&p))
+}
+
+/// Name of the generic DataView's inner window (Windows): it gets the mouse and focus
+/// events, which do not reach the control.
+const GENERIC_MAIN: &str = "wxdataviewctrlmainwindow";
 
 thread_local! {
     static TREES: RefCell<HashMap<u32, Rc<Shared>>> = RefCell::new(HashMap::new());
@@ -296,7 +337,8 @@ fn renderer(ctrl: DataViewCtrl) -> DataViewCustomRenderer {
             let has_bar = row.size > 0 && row.max > 0;
             let text_right = right - if has_bar { area } else { pad };
             let mut x = r.x + pad / 2;
-            if let Some(b) = crate::icons::bitmap(row.icon, px) {
+            // No icon (Loading row): no bitmap, not the "unknown" fallback.
+            if let Some(b) = Some(row.icon).filter(|i| !i.is_empty()).and_then(|i| crate::icons::bitmap(i, px)) {
                 dc.draw_bitmap(&b, x, r.y + (r.height - px) / 2, true);
             }
             x += px + pad;
@@ -354,7 +396,7 @@ pub struct NavTree {
 impl NavTree {
     pub fn builder(parent: &dyn WxWidget) -> NavTree {
         let ctrl = DataViewCtrl::builder(parent).with_style(DataViewStyle::Single | DataViewStyle::NoHeader).build();
-        let data = Rc::new(Data { store: RefCell::new(Store::new()), hidden: Cell::new(0) });
+        let data = Rc::new(Data { store: RefCell::new(Store::new()), hidden: Cell::new(0), depth: Cell::new(0) });
         // Callbacks resolve the item pointer through the store first, so a pointer wx
         // still holds after a delete is never read.
         type NoSet = fn(&Rc<Data>, Option<&Item>, u32, &Variant) -> bool;
@@ -394,8 +436,29 @@ impl NavTree {
         ctrl.associate_model(&model);
         ctrl.set_row_height(ctrl.from_dip_int(20));
         let id = NEXT_TREE.with(|n| n.replace(n.get() + 1));
-        TREES.with(|t| t.borrow_mut().insert(id, Rc::new(Shared { data, model, expanded: RefCell::default() })));
+        let sh = Shared { data, model, expanded: RefCell::default(), right_click: Cell::new(false), find: RefCell::new((String::new(), Instant::now())), on_sel: RefCell::default() };
+        TREES.with(|t| t.borrow_mut().insert(id, Rc::new(sh)));
         let t = NavTree { ctrl, id };
+        // Type-to-find. All ports deliver CHAR to the control (generic forwards it from its
+        // inner window); handled keys never reach NSOutlineView's / GtkTreeView's own type
+        // select, which would match the packed cell value.
+        ctrl.on_char(move |e| {
+            let WindowEventData::Keyboard(k) = &e else { return e.skip(true) };
+            let c = k.get_unicode_key().and_then(|c| char::from_u32(c as u32)).filter(|c| !c.is_control() && *c != ' ');
+            match c {
+                Some(c) if !k.control_down() && !k.cmd_down() && !k.alt_down() => t.type_find(c),
+                _ => e.skip(true),
+            }
+        });
+        if let Some(w) = ctrl.find_window_by_name(GENERIC_MAIN) {
+            // The generic port selects on right-down, before the context menu event (on up).
+            w.bind_internal(EventType::RIGHT_DOWN, move |e| {
+                if let Some(sh) = t.shared() {
+                    sh.right_click.set(true);
+                }
+                e.skip(true);
+            });
+        }
         ctrl.on_item_expanded(move |e| {
             if let (Some(i), Some(sh)) = (t.event_item(&e), t.shared()) {
                 sh.expanded.borrow_mut().insert(i);
@@ -474,11 +537,12 @@ impl NavTree {
 
     pub fn delete_all(&self) {
         let Some(sh) = self.shared() else { return };
-        sh.data.store.borrow_mut().clear();
-        sh.data.hidden.set(0);
-        sh.expanded.borrow_mut().clear();
-        sh.model.cleared();
-        sh.data.store.borrow_mut().purge();
+        mutating(&sh, || {
+            sh.data.store.borrow_mut().clear();
+            sh.data.hidden.set(0);
+            sh.expanded.borrow_mut().clear();
+            sh.model.cleared();
+        });
     }
 
     pub fn delete_children(&self, it: NavItem) {
@@ -486,17 +550,64 @@ impl NavTree {
             return self.delete_all();
         }
         let Some(sh) = self.shared() else { return };
-        let (pp, kids, gone) = {
-            let mut s = sh.data.store.borrow_mut();
-            let kids: Vec<*const Item> = s.children(it).iter().filter_map(|&c| s.ptr(c)).map(|p| p as *const Item).collect();
-            let gone: HashSet<NavItem> = s.delete_children(it).into_iter().collect();
-            (s.ptr(it).map(|p| p as *const Item), kids, gone)
-        };
-        if !kids.is_empty() {
-            sh.model.items_deleted(pp, &kids);
+        mutating(&sh, || {
+            let (pp, kids, gone) = {
+                let mut s = sh.data.store.borrow_mut();
+                let kids: Vec<*const Item> = s.children(it).iter().filter_map(|&c| s.ptr(c)).map(|p| p as *const Item).collect();
+                let gone: HashSet<NavItem> = s.delete_children(it).into_iter().collect();
+                (s.ptr(it).map(|p| p as *const Item), kids, gone)
+            };
+            if !kids.is_empty() {
+                sh.model.items_deleted(pp, &kids);
+            }
+            sh.expanded.borrow_mut().retain(|i| !gone.contains(i));
+        });
+    }
+
+    /// Replace `parent`'s children with `items` in one go: the store changes without
+    /// per-row notifications, then the view drops and re-adds `parent` (as `collapse`),
+    /// which is linear on every port. Deleting the last child of an open item one by one
+    /// would close it on generic / GTK and then ignore the added rows. An expanded
+    /// `parent` is expanded again when it has children. Selection inside `parent` is
+    /// dropped: callers keep it (`Navigator::keeping_selection`). Empty when `parent` is gone.
+    pub fn replace_children(&self, parent: NavItem, items: Vec<Item>) -> Vec<NavItem> {
+        let Some(sh) = self.shared() else { return Vec::new() };
+        if parent.0 == 0 || sh.data.store.borrow().get(parent).is_none() {
+            return Vec::new();
         }
-        sh.expanded.borrow_mut().retain(|i| !gone.contains(i));
-        sh.data.store.borrow_mut().purge();
+        let ids = mutating(&sh, || {
+            let (ids, gone) = sh.data.store.borrow_mut().replace_children(parent, items);
+            let gone: HashSet<NavItem> = gone.into_iter().collect();
+            sh.expanded.borrow_mut().retain(|i| !gone.contains(i));
+            self.readd(&sh, parent);
+            ids
+        });
+        // Re-added collapsed; its ItemExpanded event puts it back into `expanded`.
+        let open = sh.expanded.borrow_mut().remove(&parent);
+        if open && !ids.is_empty() {
+            self.expand(parent);
+        }
+        ids
+    }
+
+    /// Tell the view `it` left (hidden from the model meanwhile) and came back: it is
+    /// rebuilt collapsed, with its current children.
+    fn readd(&self, sh: &Shared, it: NavItem) {
+        let (pp, cp, parent, only) = {
+            let s = sh.data.store.borrow();
+            let Some(cp) = s.ptr(it) else { return };
+            let parent = s.parent(it).unwrap_or(NavItem(0));
+            (s.ptr(parent).map(|p| p as *const Item), cp as *const Item, parent, s.children(parent).len() == 1)
+        };
+        sh.data.hidden.set(it.0);
+        sh.model.item_deleted(pp, cp);
+        sh.data.hidden.set(0);
+        sh.model.item_added(pp, cp);
+        // Generic / GTK close a parent whose only child was deleted: open it again.
+        let reopen = only && parent.0 != 0 && sh.expanded.borrow().contains(&parent);
+        if reopen {
+            self.expand(parent);
+        }
     }
 
     pub fn children(&self, it: NavItem) -> Vec<NavItem> {
@@ -539,16 +650,24 @@ impl NavTree {
         self.change(it, |i| i.icon = icon);
     }
 
-    /// Set size bars with one view notification: all children of parents whose
-    /// largest size changed, else just the changed items.
+    /// Set size bars. macOS: one notification for all children of parents whose largest
+    /// size changed, else just the changed items. Generic / GTK look each changed item up
+    /// among its siblings (quadratic for a big folder): one repaint instead, unless only a
+    /// few rows changed.
     pub fn set_sizes(&self, sizes: &[(NavItem, Option<u64>)]) {
         let Some(sh) = self.shared() else { return };
-        let rows = {
+        let (rows, rescaled) = {
             let mut s = sh.data.store.borrow_mut();
             let parents = s.set_sizes(sizes);
-            ptrs(&s, &size_rows(&s, sizes, parents))
+            let rescaled = !parents.is_empty();
+            (ptrs(&s, &size_rows(&s, sizes, parents)), rescaled)
         };
-        if !rows.is_empty() {
+        if rows.is_empty() {
+            return;
+        }
+        if !cfg!(target_os = "macos") && (rescaled || rows.len() > 32) {
+            self.ctrl.refresh(false, None);
+        } else {
             sh.model.items_changed(&rows);
         }
     }
@@ -577,15 +696,7 @@ impl NavTree {
     /// model meanwhile) and came back, which rebuilds it collapsed. Children stay.
     pub fn collapse(&self, it: NavItem) {
         let Some(sh) = self.shared() else { return };
-        let (pp, cp) = {
-            let s = sh.data.store.borrow();
-            let Some(cp) = s.ptr(it) else { return };
-            (s.parent(it).and_then(|p| s.ptr(p)).map(|p| p as *const Item), cp as *const Item)
-        };
-        sh.data.hidden.set(it.0);
-        sh.model.item_deleted(pp, cp);
-        sh.data.hidden.set(0);
-        sh.model.item_added(pp, cp);
+        mutating(&sh, || self.readd(&sh, it));
         let s = sh.data.store.borrow();
         let under = |mut i: NavItem| loop {
             if i == it {
@@ -647,21 +758,79 @@ impl NavTree {
     pub fn on_context_menu(&self, f: impl Fn(NavItem) + 'static) {
         let t = *self;
         self.ctrl.on_item_context_menu(move |e| {
+            t.take_right_click();
             if let Some(i) = t.event_item(&e) {
                 f(i);
             }
         });
     }
 
+    /// Also run for a type-to-find match.
     pub fn on_selection_changed(&self, f: impl Fn() + 'static) {
+        let f: Rc<dyn Fn()> = Rc::new(f);
+        if let Some(sh) = self.shared() {
+            *sh.on_sel.borrow_mut() = Some(f.clone());
+        }
         self.ctrl.on_selection_changed(move |_| f());
     }
 
+    /// True (once) when the last selection change came from a right button press
+    /// (generic port only; the other ports do not select on right-click).
+    pub fn take_right_click(&self) -> bool {
+        self.shared().is_some_and(|sh| sh.right_click.replace(false))
+    }
+
+    /// Focus on the control, or on the generic port's inner window, which is the one
+    /// that really takes it.
     pub fn on_set_focus(&self, f: impl Fn() + 'static) {
+        let f: Rc<dyn Fn()> = Rc::new(f);
+        if let Some(w) = self.ctrl.find_window_by_name(GENERIC_MAIN) {
+            let f = f.clone();
+            w.bind_internal(EventType::SET_FOCUS, move |e| {
+                f();
+                e.skip(true);
+            });
+        }
         self.ctrl.on_set_focus(move |e| {
             f();
             e.skip(true);
         });
+    }
+
+    /// Type-to-find key `c`: extend the prefix (a new one after 1 s without keys) and
+    /// select the next sibling of the selected row whose text starts with it, as a click
+    /// would (preview, copy target).
+    fn type_find(&self, c: char) {
+        let Some(sh) = self.shared() else { return };
+        let prefix = {
+            let mut f = sh.find.borrow_mut();
+            if f.1.elapsed() > Duration::from_secs(1) {
+                f.0.clear();
+            }
+            f.0.push(c);
+            f.1 = Instant::now();
+            f.0.clone()
+        };
+        let cur = self.selection();
+        let sibs = self.children(cur.and_then(|c| self.parent(c)).unwrap_or(self.root()));
+        let names: Vec<String> = sibs.iter().map(|&s| self.text(s).unwrap_or_default()).collect();
+        let at = cur.and_then(|c| sibs.iter().position(|&s| s == c));
+        // A new prefix moves on from the selected row (typing one letter cycles); a longer
+        // one may still match it.
+        let start = match at {
+            Some(a) if prefix.chars().count() == 1 => a + 1,
+            Some(a) => a,
+            None => 0,
+        };
+        let Some(m) = find_prefix(&names, start, &prefix).map(|k| sibs[k]) else { return };
+        // Programmatic selection fires the event on some ports only: quiet it, then run the
+        // handler once here.
+        crate::copy::quietly(|| self.select(m));
+        self.ensure_visible(m);
+        let f = sh.on_sel.borrow().clone();
+        if let Some(f) = f {
+            f();
+        }
     }
 }
 
@@ -783,6 +952,38 @@ mod tests {
         // Redraw all of f's children, only d under g, nothing for the gone id.
         assert_eq!(size_rows(&s, &sizes, parents), vec![a, b, d]);
         assert!(s.set_sizes(&[(c, Some(5))]).is_empty()); // max unchanged
+    }
+
+    #[test]
+    fn store_replace_children() {
+        let mut s = Store::new();
+        let f = s.add(NavItem(0), item("F", None));
+        let loading = s.add(f, item("Loading…", None));
+        let a = s.add(loading, item("deep", None));
+        let p = s.ptr(loading).unwrap();
+        let (ids, gone) = s.replace_children(f, vec![item("x", Some(7)), item("y", Some(3))]);
+        assert_eq!(gone, vec![a, loading]);
+        assert_eq!(s.children(f), &ids[..]);
+        assert_eq!(ids.len(), 2);
+        assert!(ids.iter().all(|i| i.0 > a.0)); // ids never reused
+        assert!(s.id_of(p).is_none());
+        assert_eq!(s.graveyard.len(), 2); // freed only on purge, after the view was told
+        assert_eq!(s.get(f).unwrap().child_max, 7);
+        let (ids, gone) = s.replace_children(f, Vec::new());
+        assert!(ids.is_empty() && gone.len() == 2);
+        assert_eq!(s.get(f).unwrap().child_max, 0);
+    }
+
+    #[test]
+    fn type_find_prefix() {
+        let names: Vec<String> = ["DEPT", "EMP", "emp_hist", "Salgrade"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(find_prefix(&names, 0, "e"), Some(1));
+        assert_eq!(find_prefix(&names, 2, "E"), Some(2)); // from the start row on
+        assert_eq!(find_prefix(&names, 3, "e"), Some(1)); // wraps
+        assert_eq!(find_prefix(&names, 1, "emp_"), Some(2));
+        assert_eq!(find_prefix(&names, 0, "sal"), Some(3));
+        assert_eq!(find_prefix(&names, 0, "x"), None);
+        assert_eq!(find_prefix(&[], 0, "x"), None);
     }
 
     #[test]
