@@ -438,6 +438,11 @@ Review them in the grid, then Commit (F11) to insert.",
     }
 
     /// The Data tab is the selected tab (keys F11, F12, Ctrl+I, Ctrl+D, Ctrl+R, paste go to it).
+    /// Grid edits not yet posted (a preview tab with these is kept, not replaced).
+    pub fn pending(&self) -> bool {
+        self.data.as_ref().and_then(|d| d.ed.get()).is_some_and(|e| e.pending())
+    }
+
     pub fn data_active(&self) -> bool {
         let sel = self.nb.get_selection();
         sel >= 0 && matches!(self.pages.get(sel as usize), Some(Page::Data))

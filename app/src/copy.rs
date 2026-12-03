@@ -39,6 +39,11 @@ pub fn quietly<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// True inside [`quietly`]: the selection change comes from code, not the user.
+pub fn is_quiet() -> bool {
+    QUIET.with(Cell::get)
+}
+
 /// Copy from the current target. False when there is none (or it was closed).
 pub fn copy() -> bool {
     let t = TARGET.with(|t| t.borrow().clone());

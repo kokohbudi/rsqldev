@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.8.4 — 2026-12-03
+
+### Features
+- **Install updates in place**: Help ▸ Check for Updates downloads the new version for your platform, verifies it, replaces the installed copy and restarts rsqldev. When the install folder is not writable, the download page opens as before.
+- The start-up update check offers a newer version in a bar above the tabs (**Install and Restart** / **Later**) instead of a dialog.
+- Connection dialog: the **Database** field is a dropdown. After a successful **Test**, it lists the server's databases (PostgreSQL, MySQL/MariaDB, SQL Server, ClickHouse); typing a name still works.
+- Connections tree: a **single click** (or arrow keys) shows a table, view or other object in a reusable preview tab that the next click replaces. Double-click, Enter or Open keeps the tab. A preview tab with unsaved grid edits is never replaced.
+
 ## v0.8.3 — 2026-11-16
 
 ### Bug fixes

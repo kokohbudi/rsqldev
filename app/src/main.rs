@@ -133,6 +133,13 @@ const ID_SEARCH_SOURCE: i32 = ID_HIGHEST + 72;
 const ID_RECENT_OBJS: i32 = ID_HIGHEST + 73;
 const ID_PRINT: i32 = ID_HIGHEST + 74;
 const ID_WORD_WRAP: i32 = ID_HIGHEST + 75;
+const ID_UPDATE_NOW: i32 = ID_HIGHEST + 76;
+const ID_UPDATE_LATER: i32 = ID_HIGHEST + 77;
+
+thread_local! {
+    /// Bar above the tabs offering a newer version found by the start-up check (no dialog).
+    static UPDATE_BAR: std::cell::Cell<Option<InfoBar>> = const { std::cell::Cell::new(None) };
+}
 const ID_DESCRIBE: i32 = ID_HIGHEST + 61;
 
 enum Page {
@@ -208,6 +215,8 @@ pub struct App {
     clips: RefCell<Vec<String>>,
     /// View ▸ Recent Objects: (connection, owner, kind, name), newest first.
     recent_objs: RefCell<Vec<(String, String, &'static str, String)>>,
+    /// Key of the object tab opened by a single click: the next single click replaces it.
+    preview: RefCell<Option<String>>,
     _timer: Timer<Frame>,
     /// Tab count at the last prune of `pages` (pruning only when it changes).
     tabs_seen: std::cell::Cell<usize>,
@@ -651,6 +660,12 @@ impl App {
     }
 
     pub fn open_object(&self, conn: &str, owner: &str, kind: &'static str, name: &str) {
+        self.open_object_as(conn, owner, kind, name, false)
+    }
+
+    /// `preview` = single click in the tree: one tab is reused, replaced by the next single click
+    /// (VS Code's preview editor, HeidiSQL's Data tab). Opening it any other way pins it.
+    pub fn open_object_as(&self, conn: &str, owner: &str, kind: &'static str, name: &str, preview: bool) {
         let Some(c) = self.open_conn(conn) else { return };
         {
             let mut r = self.recent_objs.borrow_mut();
@@ -663,13 +678,31 @@ impl App {
         let schema = c.borrow().schema.clone();
         self.nav.reveal(conn, &schema, owner, kind, name);
         let key = format!("{conn}|{owner}|{kind}|{name}");
-        let idx = self.pages.borrow().iter().find(|p| matches!(p, Page::Obj(o) if o.key == key)).map(|p| self.nb.get_page_index(&p.panel()));
-        if let Some(i) = idx.filter(|i| *i >= 0) {
+        let obj = |k: &str| self.pages.borrow().iter().find_map(|p| match p {
+            Page::Obj(o) if o.key == k => Some(o.clone()),
+            _ => None,
+        });
+        if let Some(i) = obj(&key).map(|o| self.nb.get_page_index(&o.panel)).filter(|i| *i >= 0) {
+            if !preview && self.preview.borrow().as_deref() == Some(key.as_str()) {
+                self.preview.take();
+            }
             self.nb.set_selection(i as usize);
             return;
         }
+        // Replace the old preview tab, unless it holds grid edits not yet posted (then it stays).
+        let old = if preview { self.preview.take().and_then(|k| obj(&k)).filter(|o| !o.pending()) } else { None };
         let v = ObjectView::new(&self.nb, c, owner, kind, name);
         self.add_page(Page::Obj(v), name);
+        if let Some(o) = old {
+            self.pages.borrow_mut().retain(|p| !matches!(p, Page::Obj(x) if Rc::ptr_eq(x, &o)));
+            let idx = self.nb.get_page_index(&o.panel);
+            if idx >= 0 {
+                self.nb.delete_page(idx as usize);
+            }
+        }
+        if preview {
+            *self.preview.borrow_mut() = Some(key);
+        }
     }
 
     /// View ▸ Find DB Object: name search across all schemas, open the pick in the object viewer.
@@ -1435,16 +1468,27 @@ fn check_updates(manual: bool) {
     use rsqldev_core::download;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(download::latest_version().map_err(|e| format!("{e:#}")));
+        let _ = tx.send(download::latest_release().map_err(|e| format!("{e:#}")));
     });
     hub::every_tick(move || {
         let Ok(r) = rx.try_recv() else { return true };
         let cur = env!("CARGO_PKG_VERSION");
         match r {
-            Ok(v) if download::is_newer(&v, cur) => {
+            Ok(r) if download::is_newer(&r.version, cur) => {
+                let v = r.version;
                 app().status(0, &format!("rsqldev {v} is available (you have {cur}): Help ▸ Check for Updates"));
-                if manual && ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nOpen the download page?")) {
-                    ui::open_url(download::DOWNLOAD_PAGE);
+                match r.asset {
+                    asset if !manual => offer_update(v, cur, asset),
+                    Some((url, sha)) => {
+                        if ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nDownload and install it now? rsqldev restarts; open worksheets are kept and offered on the Start Page.")) {
+                            install_update(v, url, sha);
+                        }
+                    }
+                    None => {
+                        if ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nOpen the download page?")) {
+                            ui::open_url(download::DOWNLOAD_PAGE);
+                        }
+                    }
                 }
             }
             Ok(_) if manual => ui::info(&app().frame, &format!("rsqldev {cur} is the latest version.")),
@@ -1452,6 +1496,73 @@ fn check_updates(manual: bool) {
             _ => {}
         }
         false
+    });
+}
+
+/// Start-up check found `v`: say so in the bar above the tabs, with Install / Later buttons.
+fn offer_update(v: String, cur: &str, mut asset: Option<(String, String)>) {
+    let Some(bar) = UPDATE_BAR.with(|b| b.get()) else { return };
+    bar.add_button(ID_UPDATE_NOW, if asset.is_some() { "Install and Restart" } else { "Download Page" });
+    bar.add_button(ID_UPDATE_LATER, "Later");
+    let ver = v.clone();
+    bar.on_button(move |e| {
+        bar.dismiss();
+        if e.get_id() == ID_UPDATE_NOW {
+            match asset.take() {
+                Some((url, sha)) => install_update(ver.clone(), url, sha),
+                None => ui::open_url(rsqldev_core::download::DOWNLOAD_PAGE),
+            }
+        }
+    });
+    bar.show_message(&format!("rsqldev {v} is available (you have {cur})."), InfoBarStyle::Information);
+}
+
+/// Download the release in the background (progress in the status bar), swap it in, restart.
+fn install_update(version: String, url: String, sha: String) {
+    use rsqldev_core::download;
+    enum Msg {
+        Pct(u64),
+        Done(Result<std::path::PathBuf, String>),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let t2 = tx.clone();
+        let mut last = u64::MAX;
+        let r = download::self_update(&url, &sha, &mut |done, total| {
+            let pct = total.filter(|t| *t > 0).map_or(0, |t| done * 100 / t);
+            if pct != last {
+                last = pct;
+                let _ = t2.send(Msg::Pct(pct));
+            }
+            true
+        });
+        let _ = tx.send(Msg::Done(r.map_err(|e| format!("{e:#}"))));
+    });
+    hub::every_tick(move || {
+        loop {
+            match rx.try_recv() {
+                Ok(Msg::Pct(p)) => app().frame.set_status_text(&format!("Downloading rsqldev {version}… {p}%"), 0),
+                Ok(Msg::Done(Ok(exe))) => {
+                    let a = app();
+                    a.autosave_tick();
+                    a.save_history();
+                    match std::process::Command::new(&exe).spawn() {
+                        Ok(_) => a.frame.close(true),
+                        Err(e) => ui::error(&a.frame, &format!("rsqldev {version} is installed but could not be started: {e}\nPlease restart rsqldev.")),
+                    }
+                    return false;
+                }
+                Ok(Msg::Done(Err(e))) => {
+                    app().status(0, "");
+                    if ui::confirm(&app().frame, &format!("Could not install rsqldev {version}: {e}\n\nOpen the download page?")) {
+                        ui::open_url(download::DOWNLOAD_PAGE);
+                    }
+                    return false;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+                Err(_) => return false,
+            }
+        }
     });
 }
 
@@ -1843,6 +1954,7 @@ fn main() {
     let prefs0 = config::load_prefs();
     grid::set_null_text(&prefs0.null_display);
     rsqldev_core::lob::cleanup_stale();
+    std::thread::spawn(rsqldev_core::download::cleanup_update);
     let _ = wxdragon::main(move |_| {
         if let Some(a) = wxdragon::app::get_app() {
             a.set_appearance(match prefs0.theme.as_str() {
@@ -1910,6 +2022,9 @@ fn start(prefs0: config::Prefs) {
         split.split_vertically(&left, &nb, 300);
         split.set_minimum_pane_size(140);
         let s = BoxSizer::builder(Orientation::Vertical).build();
+        let update_bar = InfoBar::builder(&frame).build();
+        UPDATE_BAR.with(|b| b.set(Some(update_bar)));
+        s.add(&update_bar, 0, SizerFlag::Expand, 0);
         s.add(&split, 1, SizerFlag::Expand, 0);
         frame.set_sizer(s, true);
 
@@ -1934,6 +2049,7 @@ fn start(prefs0: config::Prefs) {
             log: RefCell::default(),
             clips: RefCell::default(),
             recent_objs: RefCell::default(),
+            preview: RefCell::default(),
             _timer: timer,
             tabs_seen: std::cell::Cell::new(usize::MAX),
         });
