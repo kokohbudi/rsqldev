@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.8.5-rc2 — 2026-12-03
+
+Test release (pre-release): only pre-release builds are offered it.
+
+### Bug fixes
+- Windows / Linux: the **+**, **-** and **\*** keys expand and collapse tree items again (type-to-find no longer takes them).
+- A folder that finishes loading after you collapsed its connection no longer opens the connection again.
+- Table sizes also show when the same schema appears twice in the tree (own schema and under Other Users).
+- A right-click released outside the tree no longer stops the next click from opening the preview tab.
+
 ## v0.8.5-rc1 — 2026-12-03
 
 Test release (pre-release): only pre-release builds are offered it.
