@@ -9,6 +9,7 @@ mod copy;
 mod data_editor;
 mod conn;
 mod connections;
+mod nav_tree;
 mod datapump_export;
 mod datapump_tab;
 mod datapump_import;
