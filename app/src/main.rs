@@ -215,6 +215,8 @@ pub struct App {
     clips: RefCell<Vec<String>>,
     /// View ▸ Recent Objects: (connection, owner, kind, name), newest first.
     recent_objs: RefCell<Vec<(String, String, &'static str, String)>>,
+    /// Key of the object tab opened by a single click: the next single click replaces it.
+    preview: RefCell<Option<String>>,
     _timer: Timer<Frame>,
     /// Tab count at the last prune of `pages` (pruning only when it changes).
     tabs_seen: std::cell::Cell<usize>,
@@ -658,6 +660,12 @@ impl App {
     }
 
     pub fn open_object(&self, conn: &str, owner: &str, kind: &'static str, name: &str) {
+        self.open_object_as(conn, owner, kind, name, false)
+    }
+
+    /// `preview` = single click in the tree: one tab is reused, replaced by the next single click
+    /// (VS Code's preview editor, HeidiSQL's Data tab). Opening it any other way pins it.
+    pub fn open_object_as(&self, conn: &str, owner: &str, kind: &'static str, name: &str, preview: bool) {
         let Some(c) = self.open_conn(conn) else { return };
         {
             let mut r = self.recent_objs.borrow_mut();
@@ -670,13 +678,31 @@ impl App {
         let schema = c.borrow().schema.clone();
         self.nav.reveal(conn, &schema, owner, kind, name);
         let key = format!("{conn}|{owner}|{kind}|{name}");
-        let idx = self.pages.borrow().iter().find(|p| matches!(p, Page::Obj(o) if o.key == key)).map(|p| self.nb.get_page_index(&p.panel()));
-        if let Some(i) = idx.filter(|i| *i >= 0) {
+        let obj = |k: &str| self.pages.borrow().iter().find_map(|p| match p {
+            Page::Obj(o) if o.key == k => Some(o.clone()),
+            _ => None,
+        });
+        if let Some(i) = obj(&key).map(|o| self.nb.get_page_index(&o.panel)).filter(|i| *i >= 0) {
+            if !preview && self.preview.borrow().as_deref() == Some(key.as_str()) {
+                self.preview.take();
+            }
             self.nb.set_selection(i as usize);
             return;
         }
+        // Replace the old preview tab, unless it holds grid edits not yet posted (then it stays).
+        let old = if preview { self.preview.take().and_then(|k| obj(&k)).filter(|o| !o.pending()) } else { None };
         let v = ObjectView::new(&self.nb, c, owner, kind, name);
         self.add_page(Page::Obj(v), name);
+        if let Some(o) = old {
+            self.pages.borrow_mut().retain(|p| !matches!(p, Page::Obj(x) if Rc::ptr_eq(x, &o)));
+            let idx = self.nb.get_page_index(&o.panel);
+            if idx >= 0 {
+                self.nb.delete_page(idx as usize);
+            }
+        }
+        if preview {
+            *self.preview.borrow_mut() = Some(key);
+        }
     }
 
     /// View ▸ Find DB Object: name search across all schemas, open the pick in the object viewer.
@@ -2023,6 +2049,7 @@ fn start(prefs0: config::Prefs) {
             log: RefCell::default(),
             clips: RefCell::default(),
             recent_objs: RefCell::default(),
+            preview: RefCell::default(),
             _timer: timer,
             tabs_seen: std::cell::Cell::new(usize::MAX),
         });

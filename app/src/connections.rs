@@ -185,7 +185,7 @@ impl Navigator {
         });
         tree.on_item_right_click(move |e| {
             if let Some(i) = e.get_item() {
-                tree.select_item(&i);
+                crate::copy::quietly(|| tree.select_item(&i));
                 nav.context_menu(&i);
             }
         });
@@ -203,7 +203,16 @@ impl Navigator {
             })
         };
         tree.on_set_focus(move |_| copy_target());
-        tree.on_selection_changed(move |_| copy_target());
+        tree.on_selection_changed(move |_| {
+            copy_target();
+            // Single click (or arrow keys) shows the object in the reusable preview tab.
+            if crate::copy::is_quiet() {
+                return;
+            }
+            if let Some(Node::Obj { conn, owner, kind, name }) = tree.get_selection().map(|i| nav.node(&i)) {
+                crate::app().open_object_as(&conn, &owner, kind, &name, true);
+            }
+        });
         nav
     }
 
