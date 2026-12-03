@@ -34,18 +34,19 @@ fn rgb(c: u32) -> (u8, u8, u8) {
 thread_local! {
     /// Oracle size query per connection name: false once dba_segments failed (absent = try it).
     static DBA: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
-    /// (connection, owner) with a size query queued: repeated Refresh must not pile more
-    /// onto the serial metadata lane.
-    static SIZING: std::cell::RefCell<std::collections::HashSet<(String, String)>> = Default::default();
+    /// (connection, owner, Tables folder) with a size query queued: repeated Refresh must not
+    /// pile more onto the serial metadata lane. Per folder: the same schema can be listed twice
+    /// (own schema and under Other Users).
+    static SIZING: std::cell::RefCell<std::collections::HashSet<(String, String, u64)>> = Default::default();
 }
 
 /// A `SIZING` entry, removed when dropped: after the reply, or with a callback that never
 /// runs (connection closed meanwhile).
-struct Sizing((String, String));
+struct Sizing((String, String, u64));
 
 impl Sizing {
     /// None when a size query for `key` is already queued.
-    fn start(key: (String, String)) -> Option<Sizing> {
+    fn start(key: (String, String, u64)) -> Option<Sizing> {
         SIZING.with(|s| s.borrow_mut().insert(key.clone())).then_some(Sizing(key))
     }
 }
@@ -628,7 +629,7 @@ impl Navigator {
         let db = c.borrow().kind;
         let dba = db == Kind::Oracle && DBA.with(|d| d.borrow().get(conn).copied().unwrap_or(true));
         let Some(tpl) = dialect::sizes_sql(db, dba) else { return };
-        let Some(guard) = Sizing::start((conn.to_string(), owner.to_string())) else { return };
+        let Some(guard) = Sizing::start((conn.to_string(), owner.to_string(), i.0)) else { return };
         let sql = dialect::fill(db, tpl, owner, "");
         let nav = *self;
         let (conn, owner) = (conn.to_string(), owner.to_string());

@@ -212,10 +212,19 @@ struct Shared {
 /// such call, so a handler that mutates the tree from inside a notification cannot free
 /// items an outer notification still uses.
 fn mutating<R>(sh: &Shared, f: impl FnOnce() -> R) -> R {
+    /// Leaves the depth even when `f` unwinds.
+    struct Depth<'a>(&'a std::cell::Cell<u32>);
+    impl Drop for Depth<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
     let d = &sh.data.depth;
     d.set(d.get() + 1);
-    let r = f();
-    d.set(d.get() - 1);
+    let r = {
+        let _depth = Depth(d);
+        f()
+    };
     if d.get() == 0 {
         sh.data.store.borrow_mut().purge();
     }
@@ -444,7 +453,7 @@ impl NavTree {
         // select, which would match the packed cell value.
         ctrl.on_char(move |e| {
             let WindowEventData::Keyboard(k) = &e else { return e.skip(true) };
-            let c = k.get_unicode_key().and_then(|c| char::from_u32(c as u32)).filter(|c| !c.is_control() && *c != ' ');
+            let c = k.get_unicode_key().and_then(|c| char::from_u32(c as u32)).filter(|c| !c.is_control() && !matches!(c, ' ' | '+' | '-' | '*' | '/'));
             match c {
                 Some(c) if !k.control_down() && !k.cmd_down() && !k.alt_down() => t.type_find(c),
                 _ => e.skip(true),
@@ -458,6 +467,14 @@ impl NavTree {
                 }
                 e.skip(true);
             });
+            // A right press released outside the window sends no context menu event:
+            // the next left press or key starts clean.
+            for ev in [EventType::LEFT_DOWN, EventType::KEY_DOWN] {
+                w.bind_internal(ev, move |e| {
+                    t.take_right_click();
+                    e.skip(true);
+                });
+            }
         }
         ctrl.on_item_expanded(move |e| {
             if let (Some(i), Some(sh)) = (t.event_item(&e), t.shared()) {
@@ -583,11 +600,24 @@ impl NavTree {
             ids
         });
         // Re-added collapsed; its ItemExpanded event puts it back into `expanded`.
-        let open = sh.expanded.borrow_mut().remove(&parent);
+        // An ancestor collapsed while this loaded stays collapsed (Expand would open it).
+        let open = sh.expanded.borrow_mut().remove(&parent) && self.ancestors_open(&sh, parent);
         if open && !ids.is_empty() {
             self.expand(parent);
         }
         ids
+    }
+
+    /// Every ancestor of `it` (root excluded) is expanded.
+    fn ancestors_open(&self, sh: &Shared, it: NavItem) -> bool {
+        let mut p = self.parent(it);
+        while let Some(a) = p.filter(|a| a.0 != 0) {
+            if !sh.expanded.borrow().contains(&a) {
+                return false;
+            }
+            p = self.parent(a);
+        }
+        true
     }
 
     /// Tell the view `it` left (hidden from the model meanwhile) and came back: it is
