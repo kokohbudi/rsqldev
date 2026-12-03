@@ -4,6 +4,7 @@
 # Needs: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 set -e
 cd "$(dirname "$0")/.."
+scripts/wx-src.sh
 for t in aarch64-apple-darwin x86_64-apple-darwin; do
   cargo build --release -p rsqldev --target "$t"
 done

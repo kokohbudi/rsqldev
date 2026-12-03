@@ -40,4 +40,5 @@ Native SQL Developer clone. Rust + wxWidgets via wxDragon 0.9.23 (real Cocoa / W
 - No `FindFocus`; grid focus is on an inner window → copy target via `copy::set`, programmatic moves inside `copy::quietly`.
 - HyperlinkCtrl opens its label as URL (no skip) → use StaticText.
 - `oracle` crate 0.6.3: `Bfile` is private → read server files via PL/SQL `LOADBLOBFROMFILE` chunks.
+- wxWidgets is patched (`patches/`, wx #25162: custom DataView cells repeat one row during the macOS expand animation). Run `scripts/wx-src.sh` once before a macOS build (`bundle-macos.sh` does); a wx bump means re-diffing the patch.
 - Don't move a value into a callback while borrowing it as an argument (E0505) — clone first.
