@@ -73,6 +73,17 @@ impl Store {
         self.entries.get(&it.0).map(|e| &*e.item)
     }
 
+    /// Set `expandable`; true when it changed (gone items: false).
+    pub fn set_expandable(&mut self, it: NavItem, expandable: bool) -> bool {
+        match self.get_mut(it) {
+            Some(i) if i.expandable != expandable => {
+                i.expandable = expandable;
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn get_mut(&mut self, it: NavItem) -> Option<&mut Item> {
         self.entries.get_mut(&it.0).map(|e| &mut *e.item)
     }
@@ -556,6 +567,19 @@ impl NavTree {
         }
     }
 
+    /// Show or drop `it`'s expander (an item with children always has one). The view only
+    /// re-asks IsContainer when the item is re-added, so a change also collapses `it`.
+    pub fn set_expandable(&self, it: NavItem, expandable: bool) {
+        let changed = self.shared().is_some_and(|sh| sh.data.store.borrow_mut().set_expandable(it, expandable));
+        if changed {
+            self.collapse(it);
+        }
+    }
+
+    pub fn is_expandable(&self, it: NavItem) -> bool {
+        self.shared().is_some_and(|sh| sh.data.store.borrow().get(it).is_some_and(|i| i.expandable))
+    }
+
     /// wxDragon has no Collapse: the view is told the item left (hidden from the
     /// model meanwhile) and came back, which rebuilds it collapsed. Children stay.
     pub fn collapse(&self, it: NavItem) {
@@ -696,6 +720,19 @@ mod tests {
         assert!(s.id_of(p).is_none());
         assert!(s.children(a).is_empty());
         assert_eq!(s.children(NavItem(0)), &[a, b]);
+    }
+
+    #[test]
+    fn store_set_expandable() {
+        let mut s = Store::new();
+        let a = s.add(NavItem(0), item("A", None));
+        assert!(s.set_expandable(a, true));
+        assert!(s.get(a).unwrap().expandable);
+        assert!(!s.set_expandable(a, true)); // unchanged: no view refresh needed
+        assert!(s.set_expandable(a, false));
+        assert!(!s.get(a).unwrap().expandable);
+        s.clear();
+        assert!(!s.set_expandable(a, true)); // gone
     }
 
     #[test]

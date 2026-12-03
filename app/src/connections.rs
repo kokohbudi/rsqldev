@@ -168,7 +168,21 @@ impl Navigator {
         panel.set_sizer(s, true);
         let nav = Navigator { panel, tree };
         add.on_click(move |_| crate::app().new_connection());
-        collapse.on_click(move |_| tree.collapse_all());
+        collapse.on_click(move |_| {
+            // The selection moves to its top-level row, the one still visible, as in TreeCtrl.
+            let top = tree.selection().map(|mut s| {
+                while let Some(p) = tree.parent(s).filter(|&p| p != tree.root()) {
+                    s = p;
+                }
+                s
+            });
+            crate::copy::quietly(|| {
+                tree.collapse_all();
+                if let Some(t) = top {
+                    tree.select(t);
+                }
+            });
+        });
         filter.on_click(move |_| match tree.selection().map(|i| (tree.node(i), i)) {
             Some((Node::Kind { conn, owner, kind }, i)) => nav.set_filter(i, &conn, &owner, kind, true),
             _ => crate::ui::info(&panel, "Select a folder (Tables, Views, …) under a connection to filter it."),
@@ -252,7 +266,11 @@ impl Navigator {
             }
             // Wait while a load replaces the Loading placeholder; a not yet loaded row has no
             // children until it is expanded.
-            if nav.first_child_is_loading(at) || (at != nav.tree.root() && nav.tree.children(at).is_empty() && !nav.tree.is_expanded(at)) {
+            // Gone meanwhile (Disconnect, Refresh, reload).
+            if at != nav.tree.root() && nav.tree.parent(at).is_none() {
+                return false;
+            }
+            if nav.first_child_is_loading(at) || (nav.tree.is_expandable(at) && nav.tree.children(at).is_empty() && !nav.tree.is_expanded(at)) {
                 if !nav.tree.is_expanded(at) {
                     nav.tree.expand(at);
                 }
@@ -361,6 +379,12 @@ impl Navigator {
     /// `collapse` is emulated (delete + re-add) and drops a selection inside `i`: move it
     /// to `i`, as TreeCtrl does.
     fn collapse(&self, i: NavItem) {
+        self.keeping_selection(i, || self.tree.collapse(i));
+    }
+
+    /// Run `f`, which re-adds `i` to the view (collapse, expander change); a selection on or
+    /// inside `i` ends up on `i`.
+    fn keeping_selection(&self, i: NavItem, f: impl FnOnce()) {
         let t = self.tree;
         let inside = t.selection().is_some_and(|mut s| loop {
             if s == i {
@@ -372,11 +396,19 @@ impl Navigator {
             }
         });
         crate::copy::quietly(|| {
-            t.collapse(i);
+            f();
             if inside {
                 t.select(i);
             }
         });
+    }
+
+    /// A load came back: with no children the expander goes, like TreeCtrl (Refresh brings
+    /// it back), instead of re-querying on every expand.
+    fn settle(&self, i: NavItem) {
+        if self.tree.children(i).is_empty() {
+            self.keeping_selection(i, || self.tree.set_expandable(i, false));
+        }
     }
 
     fn expanding(&self, i: NavItem) {
@@ -411,6 +443,7 @@ impl Navigator {
             Node::Schemas { conn } => self.load(i, &conn.clone(), None, move |nav, item, _, rows| {
                 let items = rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).map(|o| Self::item(&o, Node::Schema { conn: conn.clone(), owner: o.clone() }, true)).collect();
                 nav.tree.append_many(item, items);
+                true
             }),
             Node::Kind { conn, owner, kind } => {
                 let c = crate::app().open_conn(&conn);
@@ -440,6 +473,7 @@ impl Navigator {
                     // ponytail: generic wx (Windows) re-queries children per insert under an open
                     // parent, O(n²) for huge folders; fill while collapsed if that bites.
                     nav.tree.append_many(item, items);
+                    true
                 });
             }
             Node::Obj { conn, owner, kind, name } => {
@@ -462,16 +496,23 @@ impl Navigator {
                 match dialect::children_sql(db, kind).map(|s| dialect::fill(db, &s, &owner, &name)) {
                     Some(cols) => self.load(i, &conn.clone(), Some(cols), move |nav, item, _, rows| {
                         leaves(nav, item, rows);
-                        if let (Some(extra), Some(c)) = (extra, crate::app().open_conn(&conn)) {
-                            let nav = *nav;
-                            Conn::meta_query(&c, &extra, move |r| {
+                        let (Some(extra), Some(c)) = (extra, crate::app().open_conn(&conn)) else { return true };
+                        let nav = *nav;
+                        // Emptiness is decided once the extra rows are in.
+                        Conn::meta_query(&c, &extra, move |r| {
+                            crate::copy::quietly(|| {
                                 if let Ok(r) = r {
-                                    crate::copy::quietly(|| leaves(&nav, item, r.rows));
+                                    leaves(&nav, item, r.rows);
                                 }
+                                nav.settle(item);
                             });
-                        }
+                        });
+                        false
                     }),
-                    None => self.load(i, &conn, extra, move |nav, item, _, rows| leaves(nav, item, rows)),
+                    None => self.load(i, &conn, extra, move |nav, item, _, rows| {
+                        leaves(nav, item, rows);
+                        true
+                    }),
                 }
             }
             _ => {}
@@ -490,7 +531,8 @@ impl Navigator {
     }
 
     /// Run a metadata query and replace the Loading placeholder with `fill`'s children.
-    fn load(&self, i: NavItem, conn: &str, sql: Option<String>, fill: impl FnOnce(&Navigator, NavItem, Kind, Vec<Vec<rsqldev_core::Cell>>) + 'static) {
+    /// `fill` returns false when more children are still coming (it settles `i` itself).
+    fn load(&self, i: NavItem, conn: &str, sql: Option<String>, fill: impl FnOnce(&Navigator, NavItem, Kind, Vec<Vec<rsqldev_core::Cell>>) -> bool + 'static) {
         let Some(c) = crate::app().open_conn(conn) else { return };
         let kind = c.borrow().kind;
         let sql = sql.unwrap_or_else(|| dialect::schemas_sql(kind).to_string());
@@ -498,11 +540,15 @@ impl Navigator {
         Conn::meta_query(&c, &sql, move |r| {
             crate::copy::quietly(|| {
                 nav.tree.delete_children(i);
-                match r {
+                let settled = match r {
                     Ok(r) => fill(&nav, i, kind, r.rows),
                     Err(e) => {
                         nav.add(i, &format!("Error: {e}"), Node::Leaf, false);
+                        true
                     }
+                };
+                if settled {
+                    nav.settle(i);
                 }
             });
         });
@@ -512,6 +558,8 @@ impl Navigator {
         match self.tree.node(i) {
             Node::Conn(_) | Node::Schemas { .. } | Node::Schema { .. } | Node::Kind { .. } | Node::Obj { .. } => {
                 self.collapse(i);
+                // An empty load dropped the expander: back for the reload.
+                self.keeping_selection(i, || self.tree.set_expandable(i, true));
                 self.tree.delete_children(i);
                 self.add_loading(i);
                 self.tree.expand(i);
