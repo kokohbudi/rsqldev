@@ -902,12 +902,11 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     let text = || TextCtrl::builder(&dlg).build();
     let name = text();
     let drivers = ordered_drivers();
-    // Engine icons, as in the Connections tree.
-    let dbtype = BitmapComboBox::builder(&dlg).with_style(ComboBoxStyle::ReadOnly).build();
-    for d in &drivers {
-        let label = if POPULAR.contains(&d.id.as_str()) { d.label.clone() } else { format!("{}  ({}-compatible)", d.label, d.category) };
-        dbtype.append(&label, crate::icons::bitmap(&crate::icons::conn_icon(&d.id, false), 16).as_ref());
-    }
+    // Native popup, no engine icons: BitmapComboBox's own popup on macOS has no hover highlight
+    // and stays on screen over other apps after Cmd+Tab.
+    let dbtype = Choice::builder(&dlg)
+        .with_choices(drivers.iter().map(|d| if POPULAR.contains(&d.id.as_str()) { d.label.clone() } else { format!("{}  ({}-compatible)", d.label, d.category) }).collect())
+        .build();
     let folder = text();
     let user = text();
     let pw = TextCtrl::builder(&dlg).with_style(TextCtrlStyle::Password).build();
@@ -968,7 +967,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
 
     let load = move |c: &ConnConfig| {
         name.set_value(&c.name);
-        dbtype.set_selection(ordered_drivers().iter().position(|d| d.id == c.driver).unwrap_or(0) as i32);
+        dbtype.set_selection(ordered_drivers().iter().position(|d| d.id == c.driver).unwrap_or(0) as u32);
         folder.set_value(&c.folder);
         user.set_value(&c.user);
         pw.set_value(&if c.name.is_empty() { String::new() } else { config::get_password(&c.name).unwrap_or_default() });
@@ -997,7 +996,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     let sync = {
         let (ru, rd) = (rows_user.clone(), rows_det.clone());
         move || {
-            let d = ordered_drivers()[dbtype.get_selection().max(0) as usize];
+            let d = ordered_drivers()[dbtype.get_selection().unwrap_or(0) as usize];
             let ora = d.backend == Kind::Oracle;
             let file_db = d.backend.is_file();
             let ct = ctype.get_selection().unwrap_or(0);
@@ -1017,11 +1016,16 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
                 }
             }
             dlg.layout();
+            // Grow (never shrink) to fit the visible rows: Oracle shows four more than the rest.
+            let (best, now) = (dlg.get_best_size(), dlg.get_size());
+            if best.height > now.height {
+                dlg.set_size(Size::new(now.width, best.height));
+                dlg.layout();
+            }
         }
     };
     let init = existing.cloned().unwrap_or_else(blank);
     load(&init);
-    sync();
     let orig: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::new(std::cell::RefCell::new(existing.map(|c| c.name.clone())));
     if let Some(i) = existing.and_then(|e| saved.iter().position(|c| c.name == e.name)) {
         list.set_item_state(i as i64, ListItemState::Selected, ListItemState::Selected);
@@ -1053,7 +1057,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     });
 
     let read = move || {
-        let d = ordered_drivers()[dbtype.get_selection().max(0) as usize];
+        let d = ordered_drivers()[dbtype.get_selection().unwrap_or(0) as usize];
         let mut c = ConnConfig {
             name: name.get_value().trim().to_string(),
             driver: d.id.clone(),
@@ -1171,6 +1175,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     s.add_sizer(&body, 1, SizerFlag::Expand, 0);
     s.add_sizer(&buttons, 0, SizerFlag::Expand | SizerFlag::All, 8);
     dlg.set_sizer(s, true);
+    sync();
     let code = dlg.show_modal();
     let (cfg, password) = (read(), pw.get_value());
     let old = orig.borrow().clone();
