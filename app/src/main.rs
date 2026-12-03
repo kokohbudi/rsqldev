@@ -2104,6 +2104,10 @@ fn start(prefs0: config::Prefs) {
             e.skip(true);
         });
         frame.show(true);
+        // spike: removed after the GUI gate (plan Task 3 Step 2)
+        if std::env::var("RSQLDEV_NAVTREE").as_deref() == Ok("1") {
+            nav_tree::spike(&frame);
+        }
         frame.set_status_text(if a.conns.borrow().is_empty() { "No connections yet: File ▸ New Connection…" } else { "Ready" }, 0);
         if let Ok(name) = std::env::var("RSQLDEV_SELFTEST") {
             selftest(name);
