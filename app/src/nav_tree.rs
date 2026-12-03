@@ -1,5 +1,4 @@
 //! Connections navigator tree: item store (`Store`, no wx) and the `NavTree` DataView widget.
-#![allow(dead_code)] // removed once the navigator uses NavTree (plan Task 4)
 
 use crate::connections::Node;
 use crate::theme::{c, p};
@@ -98,23 +97,6 @@ impl Store {
         self.by_ptr.get(&(p as usize)).map(|&i| NavItem(i))
     }
 
-    /// Remove `it` and its subtree; ids deepest first.
-    pub fn delete(&mut self, it: NavItem) -> Vec<NavItem> {
-        let Some(parent) = self.entries.get(&it.0).map(|e| e.parent) else { return Vec::new() };
-        let mut out = self.delete_children(it);
-        if let Some(e) = self.entries.remove(&it.0) {
-            self.by_ptr.remove(&(&*e.item as *const Item as usize));
-            self.graveyard.push(e.item);
-            out.push(it);
-        }
-        match self.entries.get_mut(&parent) {
-            Some(p) => p.children.retain(|&c| c != it),
-            None => self.root.retain(|&c| c != it),
-        }
-        self.recompute_max(parent);
-        out
-    }
-
     /// Remove all descendants of `it` (kept itself); ids deepest first.
     pub fn delete_children(&mut self, it: NavItem) -> Vec<NavItem> {
         let kids = match self.entries.get_mut(&it.0) {
@@ -149,6 +131,7 @@ impl Store {
 
     /// Set size and recompute the parent's `child_max`; returns the parent
     /// when it is a real item and its `child_max` changed.
+    #[cfg(test)]
     pub fn set_size(&mut self, it: NavItem, size: Option<u64>) -> Option<NavItem> {
         self.set_sizes(&[(it, size)]).pop()
     }
@@ -541,28 +524,19 @@ impl NavTree {
         self.change(it, |i| i.text = text.to_string());
     }
 
-    pub fn set_detail(&self, it: NavItem, detail: &str) {
-        self.change(it, |i| i.detail = detail.to_string());
-    }
-
-    pub fn set_colour(&self, it: NavItem, colour: Option<(u8, u8, u8)>, bold: bool) {
-        self.change(it, |i| {
-            i.colour = colour;
-            i.bold = bold;
-        });
-    }
-
     pub fn set_icon(&self, it: NavItem, icon: String) {
         self.change(it, |i| i.icon = icon);
     }
 
     /// Set the size bar; redraws all siblings when the largest size changes.
+    #[allow(dead_code)] // table sizes (plan Task 5)
     pub fn set_size(&self, it: NavItem, size: Option<u64>) {
         self.set_sizes(&[(it, size)]);
     }
 
     /// Batch `set_size` with one view notification: all children of parents whose
     /// largest size changed, else just the changed items.
+    #[allow(dead_code)] // table sizes (plan Task 5)
     pub fn set_sizes(&self, sizes: &[(NavItem, Option<u64>)]) {
         let Some(sh) = self.shared() else { return };
         let rows = {
@@ -716,10 +690,12 @@ mod tests {
         assert_eq!(s.parent(a), Some(NavItem(0)));
         let p = s.ptr(a1).unwrap();
         assert_eq!(s.id_of(p), Some(a1));
-        assert_eq!(s.delete(a), vec![a1, a]);
+        let a2 = s.add(a1, item("A2", None));
+        assert_eq!(s.delete_children(a), vec![a2, a1]); // deepest first
         assert!(s.get(a1).is_none());
         assert!(s.id_of(p).is_none());
-        assert_eq!(s.children(NavItem(0)), &[b]);
+        assert!(s.children(a).is_empty());
+        assert_eq!(s.children(NavItem(0)), &[a, b]);
     }
 
     #[test]
@@ -727,7 +703,7 @@ mod tests {
         let mut s = Store::new();
         assert!(s.get(NavItem(999)).is_none());
         let a = s.add(NavItem(0), item("A", None));
-        s.delete(a);
+        s.clear();
         assert!(s.delete_children(a).is_empty());
         assert!(s.children(a).is_empty());
     }
@@ -764,8 +740,9 @@ mod tests {
         let a = s.add(f, item("a", Some(10)));
         let b = s.add(f, item("b", Some(20)));
         let c = s.add(g, item("c", Some(5)));
-        let gone = s.add(g, item("gone", None));
-        s.delete(gone);
+        let h = s.add(NavItem(0), item("H", None));
+        let gone = s.add(h, item("gone", None));
+        s.delete_children(h);
         // f's max rises, g's max stays 5 (c unchanged, d below it), gone id skipped.
         let d = s.add(g, item("d", Some(1)));
         let sizes = [(a, Some(30)), (d, Some(2)), (gone, Some(99))];
@@ -793,14 +770,15 @@ mod tests {
         let a = s.add(NavItem(0), item("A", None));
         let a1 = s.add(a, item("A1", None));
         let p = s.ptr(a1).unwrap();
-        s.delete(a);
+        s.add(a1, item("A2", None));
+        s.delete_children(a);
         assert!(s.id_of(p).is_none()); // gone for lookups at once ...
         assert_eq!(s.graveyard.len(), 2); // ... but its memory outlives the view's notification
         s.purge();
         assert!(s.graveyard.is_empty());
         s.add(NavItem(0), item("B", None));
         s.clear();
-        assert_eq!(s.graveyard.len(), 1);
+        assert_eq!(s.graveyard.len(), 2); // A and B
     }
 
     #[test]
@@ -809,10 +787,10 @@ mod tests {
         let f = s.add(NavItem(0), item("F", None));
         let a = s.add(f, item("a", Some(10)));
         assert_eq!(s.get(f).unwrap().child_max, 10);
-        let b = s.add(f, item("b", Some(50)));
+        s.add(f, item("b", Some(50)));
         assert_eq!(s.get(f).unwrap().child_max, 50);
         assert_eq!(s.set_size(a, Some(20)), None); // max unchanged
-        s.delete(b);
-        assert_eq!(s.get(f).unwrap().child_max, 20);
+        s.delete_children(f);
+        assert_eq!(s.get(f).unwrap().child_max, 0);
     }
 }
