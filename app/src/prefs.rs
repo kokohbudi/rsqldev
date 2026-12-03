@@ -32,6 +32,8 @@ pub fn show(parent: &Frame) {
     reopen.set_value(p.reopen_worksheets);
     let binds = CheckBox::builder(&dlg).with_label("Save bind values between sessions").build();
     binds.set_value(p.save_binds);
+    let sizes = CheckBox::builder(&dlg).with_label("Show table sizes in the Connections tree").build();
+    sizes.set_value(p.nav_sizes);
     let templates = Button::builder(&dlg).with_label("Code Templates…").build();
     let tpl = std::rc::Rc::new(std::cell::RefCell::new(p.code_templates.clone()));
     let t2 = tpl.clone();
@@ -53,6 +55,7 @@ pub fn show(parent: &Frame) {
     crate::ui::row(&dlg, &g, "", &on_connect);
     crate::ui::row(&dlg, &g, "", &reopen);
     crate::ui::row(&dlg, &g, "", &binds);
+    crate::ui::row(&dlg, &g, "", &sizes);
     crate::ui::row(&dlg, &g, "SQL History limit", &hist);
     crate::ui::row(&dlg, &g, "Display NULL as", &null);
     crate::ui::row(&dlg, &g, "Tnsnames directory", &tns);
@@ -90,6 +93,7 @@ pub fn show(parent: &Frame) {
         p.save_binds = binds.get_value();
         p.code_templates = tpl.borrow().clone();
         p.reopen_worksheets = reopen.get_value();
+        p.nav_sizes = sizes.get_value();
         if !p.save_binds {
             let _ = std::fs::remove_file(rsqldev_core::config::config_root().join("binds.toml"));
         }

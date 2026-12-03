@@ -70,6 +70,11 @@ jobs:
           github-token: ${{ github.token }}
       - if: ${{ needs.find.outputs.run == '' }}
         uses: actions/download-artifact@v4
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
       - name: GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -78,5 +83,8 @@ jobs:
           # v1.2.3-rc1 and the like are test releases: marked pre-release, not "Latest".
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          gh release create "$GITHUB_REF_NAME" $pre --repo "$GITHUB_REPOSITORY" --title "rsqldev $GITHUB_REF_NAME" --generate-notes \
+          # Release notes = this version's CHANGELOG.md section (the app's update dialog shows them).
+          awk -v t="## $GITHUB_REF_NAME " 'index($0, t) == 1 { f = 1; next } /^## v/ { if (f) exit } f' src/CHANGELOG.md > notes.md
+          if [ -s notes.md ]; then notes="--notes-file notes.md"; else notes="--generate-notes"; fi
+          gh release create "$GITHUB_REF_NAME" $pre --repo "$GITHUB_REPOSITORY" --title "rsqldev $GITHUB_REF_NAME" $notes \
             macos/rsqldev-macos-universal.zip windows/rsqldev-windows-x64.zip linux-*/rsqldev-linux-*.tar.gz

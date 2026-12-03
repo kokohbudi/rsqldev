@@ -95,6 +95,8 @@ pub struct Prefs {
     pub theme: String,
     /// Look up the latest release on start (one HTTPS request to GitHub).
     pub check_updates: bool,
+    /// Version whose start-up update dialog was closed: not offered again on start.
+    pub update_dismissed: String,
     /// Result grids: text shown for NULL (typing it back sets NULL).
     pub null_display: String,
     /// Oracle: folder with tnsnames.ora when a connection sets no tns_admin.
@@ -117,6 +119,8 @@ pub struct Prefs {
     pub code_templates: BTreeMap<String, String>,
     /// File ▸ Recent Files, newest first.
     pub recent_files: Vec<String>,
+    /// Connections tree: size bar on each table in a Tables folder (one query per schema).
+    pub nav_sizes: bool,
 }
 
 /// Connection colours offered in the dialog: (name, RGB).
@@ -174,6 +178,7 @@ impl Default for Prefs {
             client_dirs: BTreeMap::new(),
             theme: "light".into(),
             check_updates: true,
+            update_dismissed: String::new(),
             null_display: "(null)".into(),
             tns_dir: String::new(),
             open_worksheet_on_connect: true,
@@ -186,6 +191,7 @@ impl Default for Prefs {
             reopen_worksheets: true,
             code_templates: default_templates(),
             recent_files: vec![],
+            nav_sizes: true,
         }
     }
 }

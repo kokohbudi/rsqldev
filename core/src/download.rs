@@ -190,6 +190,12 @@ pub const DOWNLOAD_PAGE: &str = "https://kokohbudi.github.io/rsqldev/";
 pub struct Release {
     pub version: String,
     pub asset: Option<(String, String)>,
+    /// Release notes (Markdown, from CHANGELOG.md via release.yml).
+    pub notes: String,
+    /// Publish date, `2026-12-03`.
+    pub date: String,
+    /// The release's web page.
+    pub page: String,
 }
 
 /// Release archive name for this build's platform (as `.github/workflows/build.yml` names them).
@@ -202,19 +208,35 @@ fn asset_name() -> Option<String> {
     }
 }
 
+/// The newest release. A pre-release build (`0.8.5-rc1`) also sees pre-releases, so test
+/// versions update to each other; a normal build only sees GitHub's "latest" release.
 pub fn latest_release() -> Result<Release> {
+    let pre = env!("CARGO_PKG_VERSION").contains('-');
+    let url = if pre { "https://api.github.com/repos/kokohbudi/rsqldev/releases?per_page=10" } else { "https://api.github.com/repos/kokohbudi/rsqldev/releases/latest" };
     let r = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .user_agent(concat!("rsqldev/", env!("CARGO_PKG_VERSION")))
         .build()?
-        .get("https://api.github.com/repos/kokohbudi/rsqldev/releases/latest")
+        .get(url)
         .send()?
         .error_for_status()?;
     parse_release(&r.text()?)
 }
 
+/// One release object, or a list of them (the newest non-draft wins).
 fn parse_release(json: &str) -> Result<Release> {
     let v: serde_json::Value = serde_json::from_str(json)?;
+    let v = match v.as_array() {
+        Some(list) => list
+            .iter()
+            .filter(|r| !r["draft"].as_bool().unwrap_or(false) && r["tag_name"].is_string())
+            .max_by(|a, b| {
+                let (a, b) = (a["tag_name"].as_str().unwrap().trim_start_matches('v'), b["tag_name"].as_str().unwrap().trim_start_matches('v'));
+                if is_newer(a, b) { std::cmp::Ordering::Greater } else if is_newer(b, a) { std::cmp::Ordering::Less } else { std::cmp::Ordering::Equal }
+            })
+            .ok_or_else(|| anyhow!("no releases"))?,
+        None => &v,
+    };
     let tag = v["tag_name"].as_str().ok_or_else(|| anyhow!("no tag_name in the release"))?;
     let name = asset_name();
     // No digest (older releases) = no verified download: the user gets the download page.
@@ -222,7 +244,14 @@ fn parse_release(json: &str) -> Result<Release> {
         let sha = a["digest"].as_str()?.strip_prefix("sha256:")?;
         Some((a["browser_download_url"].as_str()?.to_string(), sha.to_string()))
     });
-    Ok(Release { version: tag.trim_start_matches('v').to_string(), asset })
+    let text = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    Ok(Release {
+        version: tag.trim_start_matches('v').to_string(),
+        asset,
+        notes: text("body").replace("\r\n", "\n"),
+        date: text("published_at").chars().take(10).collect(),
+        page: v["html_url"].as_str().unwrap_or(DOWNLOAD_PAGE).to_string(),
+    })
 }
 
 const UPDATE_DIR: &str = ".rsqldev-update";
@@ -303,15 +332,43 @@ pub fn cleanup_update() {
     }
 }
 
-/// `latest` is a higher dotted version than `current`.
+/// `latest` is a higher version than `current`: dotted numbers, then a release beats its
+/// pre-releases (`0.8.5` > `0.8.5-rc2`), and pre-releases compare by label and number
+/// (`rc10` > `rc2` > `beta3`).
 pub fn is_newer(latest: &str, current: &str) -> bool {
-    let nums = |v: &str| v.split(['.', '-']).map(|p| p.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
-    nums(latest) > nums(current)
+    fn key(v: &str) -> (Vec<u64>, bool, String, u64) {
+        let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
+        let nums = core.split('.').map(|p| p.parse().unwrap_or(0)).collect();
+        let pre = pre.unwrap_or_default();
+        let digits = pre.trim_start_matches(|c: char| !c.is_ascii_digit());
+        (nums, pre.is_empty(), pre[..pre.len() - digits.len()].to_string(), digits.parse().unwrap_or(0))
+    }
+    key(latest) > key(current)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions_order_pre_releases() {
+        assert!(is_newer("0.8.5", "0.8.4"));
+        assert!(is_newer("0.10.0", "0.9.9"));
+        assert!(is_newer("0.8.5-rc2", "0.8.5-rc1"));
+        assert!(is_newer("0.8.5-rc10", "0.8.5-rc2"));
+        assert!(is_newer("0.8.5", "0.8.5-rc2"));
+        assert!(is_newer("0.8.5-rc1", "0.8.4"));
+        assert!(!is_newer("0.8.5-rc1", "0.8.5"));
+        assert!(!is_newer("0.8.4", "0.8.4"));
+    }
+
+    /// The pre-release feed is a list: the highest version wins, drafts are skipped.
+    #[test]
+    fn release_list_picks_newest() {
+        let json = r#"[{"tag_name":"v0.9.0","draft":true},{"tag_name":"v0.8.5-rc1","body":"a"},{"tag_name":"v0.8.5-rc2","body":"b\r\nc","published_at":"2026-12-04T01:02:03Z","html_url":"p"},{"tag_name":"v0.8.4"}]"#;
+        let r = parse_release(json).unwrap();
+        assert_eq!((r.version.as_str(), r.notes.as_str(), r.date.as_str(), r.page.as_str()), ("0.8.5-rc2", "b\nc", "2026-12-04", "p"));
+    }
 
     #[test]
     fn release_asset_for_this_platform() {

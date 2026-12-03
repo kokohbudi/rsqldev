@@ -1,6 +1,7 @@
 //! Connections navigator (tree) and the New / Edit Database Connection dialog.
 
 use crate::conn::{Conn, ConnRef};
+use crate::nav_tree::{Item, NavItem, NavTree};
 use rsqldev_core::config::{self, ConnConfig};
 use rsqldev_core::dialect;
 use rsqldev_core::registry::{self, Kind};
@@ -22,7 +23,62 @@ pub enum Node {
 #[derive(Clone, Copy)]
 pub struct Navigator {
     pub panel: Panel,
-    pub tree: TreeCtrl,
+    pub tree: NavTree,
+}
+
+/// 0xRRGGBB → (r, g, b).
+fn rgb(c: u32) -> (u8, u8, u8) {
+    ((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+thread_local! {
+    /// Oracle size query per connection name: false once dba_segments failed (absent = try it).
+    static DBA: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+    /// (connection, owner, Tables folder) with a size query queued: repeated Refresh must not
+    /// pile more onto the serial metadata lane. Per folder: the same schema can be listed twice
+    /// (own schema and under Other Users).
+    static SIZING: std::cell::RefCell<std::collections::HashSet<(String, String, u64)>> = Default::default();
+}
+
+/// A `SIZING` entry, removed when dropped: after the reply, or with a callback that never
+/// runs (connection closed meanwhile).
+struct Sizing((String, String, u64));
+
+impl Sizing {
+    /// None when a size query for `key` is already queued.
+    fn start(key: (String, String, u64)) -> Option<Sizing> {
+        SIZING.with(|s| s.borrow_mut().insert(key.clone())).then_some(Sizing(key))
+    }
+}
+
+impl Drop for Sizing {
+    fn drop(&mut self) {
+        let _ = SIZING.try_with(|s| s.borrow_mut().remove(&self.0));
+    }
+}
+
+/// Run `f` on the next UI tick: tree rebuilds must not run inside the view's own expand
+/// handling (they delete the item being expanded).
+fn later(f: impl FnOnce() + 'static) {
+    let mut f = Some(f);
+    crate::hub::every_tick(move || {
+        if let Some(f) = f.take() {
+            f();
+        }
+        false
+    });
+}
+
+/// Rows of a load, handed over once all of them are in (see `Navigator::load`).
+type Done = Box<dyn FnOnce(Vec<Item>)>;
+
+/// Map (name, bytes) rows onto a folder's children by object name (not label); children
+/// without a row, non-objects and unparsable byte counts get None.
+fn sizes_by_name(children: &[(NavItem, Node)], rows: &[Vec<rsqldev_core::Cell>]) -> Vec<(NavItem, Option<u64>)> {
+    // Drivers may hand NUMBER back as "123" or "123.0".
+    let bytes = |s: &str| s.parse::<u64>().ok().or_else(|| s.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64));
+    let by_name: std::collections::HashMap<&str, u64> = rows.iter().filter_map(|r| Some((r.first()?.as_deref()?, bytes(r.get(1)?.as_deref()?.trim())?))).collect();
+    children.iter().map(|(it, n)| (*it, if let Node::Obj { name, .. } = n { by_name.get(name.as_str()).copied() } else { None })).collect()
 }
 
 const M_CONNECT: i32 = 7101;
@@ -155,61 +211,76 @@ impl Navigator {
         bar.add(&refresh, 0, SizerFlag::All, 3);
         bar.add(&filter, 0, SizerFlag::All, 3);
         bar.add(&collapse, 0, SizerFlag::All, 3);
-        let tree = TreeCtrl::builder(&panel).with_style(TreeCtrlStyle::Default | TreeCtrlStyle::HideRoot).build();
-        tree.set_image_list(crate::icons::tree_images(tree.from_dip_int(16)));
+        let tree = NavTree::builder(&panel);
         let s = BoxSizer::builder(Orientation::Vertical).build();
         s.add_sizer(&bar, 0, SizerFlag::Expand, 0);
-        s.add(&tree, 1, SizerFlag::Expand, 0);
+        s.add(&tree.widget(), 1, SizerFlag::Expand, 0);
         panel.set_sizer(s, true);
         let nav = Navigator { panel, tree };
         add.on_click(move |_| crate::app().new_connection());
-        collapse.on_click(move |_| tree.collapse_all());
-        filter.on_click(move |_| match tree.get_selection().map(|i| (nav.node(&i), i)) {
-            Some((Node::Kind { conn, owner, kind }, i)) => nav.set_filter(&i, &conn, &owner, kind, true),
-            _ => crate::ui::info(&tree, "Select a folder (Tables, Views, …) under a connection to filter it."),
+        collapse.on_click(move |_| {
+            // The selection moves to its top-level row, the one still visible, as in TreeCtrl.
+            let top = tree.selection().map(|mut s| {
+                while let Some(p) = tree.parent(s).filter(|&p| p != tree.root()) {
+                    s = p;
+                }
+                s
+            });
+            crate::copy::quietly(|| {
+                tree.collapse_all();
+                if let Some(t) = top {
+                    tree.select(t);
+                }
+            });
+        });
+        filter.on_click(move |_| match tree.selection().map(|i| (tree.node(i), i)) {
+            Some((Node::Kind { conn, owner, kind }, i)) => nav.set_filter(i, &conn, &owner, kind, true),
+            _ => crate::ui::info(&panel, "Select a folder (Tables, Views, …) under a connection to filter it."),
         });
         refresh.on_click(move |_| {
-            if let Some(i) = tree.get_selection() {
-                nav.refresh(&i);
+            if let Some(i) = tree.selection() {
+                nav.refresh(i);
             }
         });
-        tree.on_item_expanding(move |e| {
-            if let Some(i) = e.get_item() {
-                nav.expanding(&i);
-            }
-        });
-        tree.on_item_activated(move |e| {
-            if let Some(i) = e.get_item() {
-                nav.activated(&i);
-            }
-        });
-        tree.on_item_right_click(move |e| {
-            if let Some(i) = e.get_item() {
-                crate::copy::quietly(|| tree.select_item(&i));
-                nav.context_menu(&i);
-            }
-        });
-        // Ctrl+C / Cmd+C copies the selected node's name (connection, table, column, ...).
-        // Registered on focus and on the user's selecting; rebuilds from code run quietly.
+        // Ctrl+C / Cmd+C copies the selected node's name (connection, table, column, ...), not
+        // the drawn label. Registered on focus, selecting, activating and the context menu
+        // (Windows: focus events may not arrive); rebuilds from code run quietly.
         let copy_target = move || {
             crate::copy::set(move || {
                 if !tree.is_valid() {
                     return false;
                 }
-                if let Some(t) = tree.get_selection().and_then(|i| tree.get_item_text(&i)).filter(|t| !t.is_empty()) {
+                let name = tree.selection().and_then(|i| match tree.node(i) {
+                    Node::Conn(name) | Node::Obj { name, .. } | Node::Schema { owner: name, .. } => Some(name),
+                    _ => tree.text(i),
+                });
+                if let Some(t) = name.filter(|t| !t.is_empty()) {
                     Clipboard::get().set_text(&t);
                 }
                 true
             })
         };
-        tree.on_set_focus(move |_| copy_target());
-        tree.on_selection_changed(move |_| {
+        tree.on_set_focus(copy_target);
+        tree.on_expanding(move |i| nav.expanding(i));
+        tree.on_activated(move |i| {
             copy_target();
-            // Single click (or arrow keys) shows the object in the reusable preview tab.
-            if crate::copy::is_quiet() {
+            nav.activated(i)
+        });
+        tree.on_context_menu(move |i| {
+            // Right-click does not select the row on macOS.
+            crate::copy::quietly(|| tree.select(i));
+            copy_target();
+            nav.context_menu(i);
+        });
+        tree.on_selection_changed(move || {
+            copy_target();
+            // Single click (or arrow keys) shows the object in the reusable preview tab; a
+            // right-click selecting the row (Windows) opens the context menu only.
+            let right = tree.take_right_click();
+            if crate::copy::is_quiet() || right {
                 return;
             }
-            if let Some(Node::Obj { conn, owner, kind, name }) = tree.get_selection().map(|i| nav.node(&i)) {
+            if let Some(Node::Obj { conn, owner, kind, name }) = tree.selection().map(|i| tree.node(i)) {
                 crate::app().open_object_as(&conn, &owner, kind, &name, true);
             }
         });
@@ -218,10 +289,9 @@ impl Navigator {
 
     /// Expand the first connection and its Tables folder (self-test screenshots).
     pub fn expand_first(&self) {
-        let Some(root) = self.tree.get_root_item() else { return };
-        if let Some((c, _)) = self.tree.get_first_child(&root) {
-            self.tree.expand(&c);
-            crate::copy::quietly(|| self.tree.select_item(&c));
+        if let Some(&c) = self.tree.children(self.tree.root()).first() {
+            self.tree.expand(c);
+            crate::copy::quietly(|| self.tree.select(c));
         }
     }
 
@@ -244,32 +314,43 @@ impl Navigator {
             v.push(Box::new(move |n| matches!(n, Node::Obj { name: x, .. } if *x == n1)));
             v
         };
-        let Some(root) = self.tree.get_root_item() else { return };
-        let (mut at, mut step) = (root, 0usize);
+        let (mut at, mut step) = (self.tree.root(), 0usize);
+        // Expanded once per row: a cancelled or failed connect collapses it again, and asking
+        // for the password over and over would be worse than giving up.
+        let mut asked: Option<NavItem> = None;
         let start = std::time::Instant::now();
         crate::hub::every_tick(move || {
             if !nav.tree.is_valid() || start.elapsed().as_secs() > 15 {
                 return false;
             }
-            // Wait while a load replaces the Loading placeholder.
-            if nav.first_child_is_loading(&at) {
-                if !nav.tree.is_expanded(&at) {
-                    nav.tree.expand(&at);
+            // Wait while a load replaces the Loading placeholder; a not yet loaded row has no
+            // children until it is expanded.
+            // Gone meanwhile (Disconnect, Refresh, reload).
+            if at != nav.tree.root() && nav.tree.parent(at).is_none() {
+                return false;
+            }
+            if nav.first_child_is_loading(at) || (nav.tree.is_expandable(at) && nav.tree.children(at).is_empty() && !nav.tree.is_expanded(at)) {
+                if !nav.tree.is_expanded(at) {
+                    if asked == Some(at) {
+                        return false;
+                    }
+                    asked = Some(at);
+                    nav.tree.expand(at);
                 }
                 return true;
             }
             // Connections can sit in folders: look one folder level deep at the top.
-            let found = nav.child_where(&at, &steps[step]).or_else(|| {
-                (step == 0).then(|| nav.children(&at).into_iter().filter(|c| matches!(nav.node(c), Node::Folder)).find_map(|f| nav.child_where(&f, &steps[0]))).flatten()
+            let found = nav.child_where(at, &steps[step]).or_else(|| {
+                (step == 0).then(|| nav.tree.children(at).into_iter().filter(|&c| matches!(nav.tree.node(c), Node::Folder)).find_map(|f| nav.child_where(f, &steps[0]))).flatten()
             });
             let Some(next) = found else { return false };
             step += 1;
             if step == steps.len() {
-                crate::copy::quietly(|| nav.tree.select_item(&next));
-                nav.tree.ensure_visible(&next);
+                crate::copy::quietly(|| nav.tree.select(next));
+                nav.tree.ensure_visible(next);
                 return false;
             }
-            nav.tree.expand(&next);
+            nav.tree.expand(next);
             at = next;
             true
         });
@@ -277,69 +358,49 @@ impl Navigator {
 
     /// Expand and select connection `name`'s node (connections can sit one folder deep).
     pub fn expand_conn(&self, name: &str) {
-        let Some(root) = self.tree.get_root_item() else { return };
+        let root = self.tree.root();
         let is = |n: &Node| matches!(n, Node::Conn(c) if c == name);
-        let found = self.child_where(&root, &is).or_else(|| self.children(&root).into_iter().filter(|c| matches!(self.node(c), Node::Folder)).find_map(|f| self.child_where(&f, &is)));
+        let found = self.child_where(root, &is).or_else(|| self.tree.children(root).into_iter().filter(|&c| matches!(self.tree.node(c), Node::Folder)).find_map(|f| self.child_where(f, &is)));
         if let Some(i) = found {
-            self.tree.expand(&i);
-            crate::copy::quietly(|| self.tree.select_item(&i));
+            self.tree.expand(i);
+            crate::copy::quietly(|| self.tree.select(i));
         }
     }
 
-    fn children(&self, i: &TreeItemId) -> Vec<TreeItemId> {
-        let mut out = vec![];
-        if let Some((mut c, _)) = self.tree.get_first_child(i) {
-            loop {
-                out.push(c.clone());
-                match self.tree.get_next_sibling(&c) {
-                    Some(n) => c = n,
-                    None => break,
-                }
-            }
-        }
-        out
+    fn child_where(&self, i: NavItem, f: &dyn Fn(&Node) -> bool) -> Option<NavItem> {
+        self.tree.children(i).into_iter().find(|&c| f(&self.tree.node(c)))
     }
 
-    fn child_where(&self, i: &TreeItemId, f: &dyn Fn(&Node) -> bool) -> Option<TreeItemId> {
-        self.children(i).into_iter().find(|c| f(&self.node(c)))
-    }
-
-    fn node(&self, i: &TreeItemId) -> Node {
-        self.tree.get_custom_data(i).and_then(|d| d.downcast_ref::<Node>().cloned()).unwrap_or(Node::Leaf)
-    }
-
-    /// Tree image of connection `name`: its engine's icon, with the "open" badge when `up`.
-    fn conn_image(name: &str, up: bool) -> i32 {
+    /// Tree icon of connection `name`: its engine's icon, with the "open" badge when `up`.
+    fn conn_icon(name: &str, up: bool) -> String {
         let driver = crate::app().conns.borrow().iter().find(|c| c.name == name).map(|c| c.driver.clone()).unwrap_or_default();
-        crate::icons::tree_index(&crate::icons::conn_icon(&driver, up))
+        crate::icons::conn_icon(&driver, up)
     }
 
-    fn set_conn_image(&self, i: &TreeItemId, name: &str, up: bool) {
-        let img = Self::conn_image(name, up);
-        self.tree.set_item_image(i, img, TreeItemIcon::Normal);
-        self.tree.set_item_image(i, img, TreeItemIcon::Selected);
+    fn set_conn_icon(&self, i: NavItem, name: &str, up: bool) {
+        self.tree.set_icon(i, Self::conn_icon(name, up));
     }
 
-    fn add(&self, parent: &TreeItemId, text: &str, n: Node, expandable: bool) -> Option<TreeItemId> {
+    /// A row for node `n`. `expandable` rows show an expander and load their children
+    /// (behind a Loading placeholder) when first expanded.
+    fn item(text: &str, n: Node, expandable: bool) -> Item {
         let icon = match &n {
-            Node::Conn(_) => "",
-            Node::Folder => "folder",
-            Node::Schemas { .. } | Node::Schema { .. } => "user",
-            Node::Kind { kind, .. } => crate::icons::for_kind(kind),
-            Node::Obj { kind, .. } => crate::icons::for_kind(kind),
-            Node::Leaf => "column",
-            Node::Loading => "",
+            Node::Conn(name) => Self::conn_icon(name, crate::app().open_conn(name).is_some()),
+            Node::Folder => "folder".into(),
+            Node::Schemas { .. } | Node::Schema { .. } => "user".into(),
+            Node::Kind { kind, .. } | Node::Obj { kind, .. } => crate::icons::for_kind(kind).into(),
+            Node::Leaf => "column".into(),
+            Node::Loading => String::new(),
         };
-        let img = match &n {
-            Node::Conn(name) => Self::conn_image(name, crate::app().open_conn(name).is_some()),
-            _ => crate::icons::tree_index(icon),
-        };
-        let img = Some(img).filter(|i| *i >= 0);
-        let i = self.tree.append_item_with_data(parent, text, n, img, img)?;
-        if expandable {
-            self.tree.append_item_with_data(&i, "Loading…", Node::Loading, None, None);
-        }
-        Some(i)
+        Item { node: n, text: text.into(), detail: String::new(), icon, colour: None, bold: false, size: None, child_max: 0, expandable }
+    }
+
+    fn add(&self, parent: NavItem, text: &str, n: Node, expandable: bool) -> Option<NavItem> {
+        self.tree.append(parent, Self::item(text, n, expandable))
+    }
+
+    fn add_loading(&self, i: NavItem) {
+        self.add(i, "Loading…", Node::Loading, false);
     }
 
     /// Rebuild the top level from saved connections, grouped by folder.
@@ -349,70 +410,121 @@ impl Navigator {
 
     fn rebuild(&self, conns: &[ConnConfig]) {
         let t = self.tree;
-        t.delete_all_items();
-        let Some(root) = t.add_root("Connections", None, None) else { return };
-        let mut folders: BTreeMap<&str, TreeItemId> = BTreeMap::new();
+        t.delete_all();
+        let root = t.root();
+        let mut folders: BTreeMap<&str, NavItem> = BTreeMap::new();
         let mut sorted: Vec<&ConnConfig> = conns.iter().collect();
         sorted.sort_by_key(|c| (c.folder.to_lowercase(), c.name.to_lowercase()));
         for c in sorted {
             let parent = if c.folder.is_empty() {
-                root.clone()
+                root
+            } else if let Some(&f) = folders.get(c.folder.as_str()) {
+                f
             } else {
-                folders.entry(&c.folder).or_insert_with(|| self.add(&root, &c.folder, Node::Folder, false).unwrap()).clone()
+                let Some(f) = self.add(root, &c.folder, Node::Folder, false) else { continue };
+                folders.insert(&c.folder, f);
+                f
             };
-            if let Some(i) = self.add(&parent, &c.name, Node::Conn(c.name.clone()), true) {
-                if let Some(rgb) = config::conn_colour(&c.color) {
-                    self.tree.set_item_text_colour(&i, crate::theme::c(rgb));
-                    self.tree.set_item_bold(&i, true);
-                }
+            let mut it = Self::item(&c.name, Node::Conn(c.name.clone()), true);
+            it.detail = details(c);
+            if let Some(c) = config::conn_colour(&c.color) {
+                it.colour = Some(rgb(c));
+                it.bold = true;
             }
+            t.append(parent, it);
         }
     }
 
-    fn first_child_is_loading(&self, i: &TreeItemId) -> bool {
-        self.tree.get_first_child(i).is_some_and(|(c, _)| matches!(self.node(&c), Node::Loading))
+    fn first_child_is_loading(&self, i: NavItem) -> bool {
+        self.tree.children(i).first().is_some_and(|&c| matches!(self.tree.node(c), Node::Loading))
     }
 
-    fn expanding(&self, i: &TreeItemId) {
-        if !self.first_child_is_loading(i) {
+    /// `collapse` is emulated (delete + re-add) and drops a selection inside `i`: move it
+    /// to `i`, as TreeCtrl does.
+    fn collapse(&self, i: NavItem) {
+        self.keeping_selection(i, || self.tree.collapse(i));
+    }
+
+    /// Run `f`, which re-adds `i` to the view (collapse, expander change); a selection on or
+    /// inside `i` ends up on `i`.
+    fn keeping_selection(&self, i: NavItem, f: impl FnOnce()) {
+        let t = self.tree;
+        let inside = t.selection().is_some_and(|mut s| loop {
+            if s == i {
+                break true;
+            }
+            match t.parent(s) {
+                Some(p) if p != t.root() => s = p,
+                _ => break false,
+            }
+        });
+        crate::copy::quietly(|| {
+            f();
+            if inside {
+                t.select(i);
+            }
+        });
+    }
+
+    /// A load came back: with no children the expander goes, like TreeCtrl (Refresh brings
+    /// it back), instead of re-querying on every expand.
+    fn settle(&self, i: NavItem) {
+        if self.tree.children(i).is_empty() {
+            self.keeping_selection(i, || self.tree.set_expandable(i, false));
+        }
+    }
+
+    fn expanding(&self, i: NavItem) {
+        // A schema's folders need no query: added at once, while the view is about to open it.
+        if let Node::Schema { conn, owner } = self.tree.node(i) {
+            if let (true, Some(c)) = (self.tree.children(i).is_empty(), crate::app().open_conn(&conn)) {
+                let kind = c.borrow().kind;
+                self.tree.append_many(i, Self::folder_items(&conn, &owner, kind));
+            }
+            return;
+        }
+        // Not loaded yet: no children (rows added in bulk) or the Loading placeholder.
+        if self.tree.children(i).is_empty() {
+            if matches!(self.tree.node(i), Node::Folder | Node::Leaf | Node::Loading) {
+                return;
+            }
+            self.add_loading(i);
+        } else if !self.first_child_is_loading(i) {
             return;
         }
         let nav = *self;
-        let item = i.clone();
-        match self.node(i) {
-            Node::Conn(name) => crate::app().connect(&name.clone(), move |c| {
-                let owner = c.borrow().schema.clone();
-                crate::copy::quietly(|| {
-                    nav.tree.delete_children(&item);
-                    nav.set_conn_image(&item, &name, true);
-                    nav.add_folders(&item, &name, &owner, c.borrow().kind);
-                    nav.add(&item, dialect::schemas_label(c.borrow().kind), Node::Schemas { conn: name.clone() }, true);
-                    nav.tree.expand(&item);
+        match self.tree.node(i) {
+            // An open connection answers at once, inside this expand handler: rebuild later.
+            Node::Conn(name) => crate::app().try_connect(&name.clone(), move |c| {
+                later(move || {
+                    if nav.tree.parent(i).is_none() {
+                        return;
+                    }
+                    let Some(c) = c else {
+                        // Cancelled or failed: closed again, Loading kept, so the next expand
+                        // connects again.
+                        return nav.collapse(i);
+                    };
+                    let (owner, kind) = (c.borrow().schema.clone(), c.borrow().kind);
+                    let mut items = Self::folder_items(&name, &owner, kind);
+                    items.push(Self::item(dialect::schemas_label(kind), Node::Schemas { conn: name.clone() }, true));
+                    nav.set_conn_icon(i, &name, true);
+                    nav.fill(i, items);
+                    nav.tree.expand(i);
                 });
             }),
-            Node::Schema { conn, owner } => {
-                if let Some(c) = crate::app().open_conn(&conn) {
-                    let kind = c.borrow().kind;
-                    self.tree.delete_children(i);
-                    self.add_folders(i, &conn, &owner, kind);
-                }
-            }
-            Node::Schemas { conn } => self.load(i, &conn.clone(), None, move |nav, item, kind, rows| {
-                for r in rows {
-                    if let Some(o) = r.first().cloned().flatten() {
-                        nav.add(item, &o, Node::Schema { conn: conn.clone(), owner: o.clone() }, true);
-                    }
-                }
-                let _ = kind;
+            Node::Schemas { conn } => self.load(i, &conn.clone(), None, move |_, rows, done| {
+                done(rows.into_iter().filter_map(|r| r.into_iter().next().flatten()).map(|o| Self::item(&o, Node::Schema { conn: conn.clone(), owner: o.clone() }, true)).collect())
             }),
             Node::Kind { conn, owner, kind } => {
                 let c = crate::app().open_conn(&conn);
                 let db = c.map(|c| c.borrow().kind).unwrap_or(Kind::Sqlite);
                 let sql = dialect::list_sql(db, kind, &owner);
                 let pat = filter_of(&conn, &owner, kind);
-                self.load(i, &conn.clone(), sql, move |nav, item, db, rows| {
+                self.load(i, &conn.clone(), sql, move |db, rows, done| {
                     let expandable = dialect::children_sql(db, kind).is_some() || dialect::extra_children_sql(db, kind).is_some();
-                    let red = crate::theme::c(crate::theme::p().invalid);
+                    let red = rgb(crate::theme::p().invalid);
+                    let mut items = Vec::with_capacity(rows.len());
                     for r in rows {
                         let Some(name) = r.first().cloned().flatten() else { continue };
                         // ponytail: filtered client side (the full list is fetched, only matches go
@@ -423,11 +535,15 @@ impl Navigator {
                         let n = Node::Obj { conn: conn.clone(), owner: owner.clone(), kind, name: name.clone() };
                         // A third column, when listed, is the label (Recycle Bin: original name).
                         let label = r.get(2).cloned().flatten().unwrap_or_else(|| name.clone());
-                        if let Some(ni) = nav.add(item, &label, n, expandable) {
-                            if r.get(1).and_then(|s| s.as_deref()) == Some("INVALID") {
-                                nav.tree.set_item_text_colour(&ni, red);
-                            }
+                        let mut it = Self::item(&label, n, expandable);
+                        if r.get(1).and_then(|s| s.as_deref()) == Some("INVALID") {
+                            it.colour = Some(red);
                         }
+                        items.push(it);
+                    }
+                    done(items);
+                    if kind == dialect::TABLE && crate::app().prefs().nav_sizes {
+                        nav.load_sizes(i, &conn, &owner);
                     }
                 });
             }
@@ -435,67 +551,122 @@ impl Navigator {
                 let c = crate::app().open_conn(&conn);
                 let db = c.map(|c| c.borrow().kind).unwrap_or(Kind::Sqlite);
                 let extra = dialect::extra_children_sql(db, kind).map(|s| dialect::fill(db, s, &owner, &name));
-                let leaves = |nav: &Navigator, item: &TreeItemId, rows: Vec<Vec<rsqldev_core::Cell>>| {
-                    for r in rows {
-                        let name = r.first().cloned().flatten().unwrap_or_default();
-                        let detail = r.get(1).cloned().flatten().unwrap_or_default();
-                        let text = if detail.trim().is_empty() { name } else { format!("{name} ({})", detail.trim().to_uppercase()) };
-                        nav.add(item, &text, Node::Leaf, false);
-                    }
+                let leaves = |rows: Vec<Vec<rsqldev_core::Cell>>| -> Vec<Item> {
+                    rows.into_iter()
+                        .map(|r| {
+                            let name = r.first().cloned().flatten().unwrap_or_default();
+                            let detail = r.get(1).cloned().flatten().unwrap_or_default();
+                            let text = if detail.trim().is_empty() { name } else { format!("{name} ({})", detail.trim().to_uppercase()) };
+                            Self::item(&text, Node::Leaf, false)
+                        })
+                        .collect()
                 };
-                // Columns first (if any), then members / arguments / partitions.
+                // Columns first (if any), then members / arguments / partitions: one fill
+                // once both are in.
                 match dialect::children_sql(db, kind).map(|s| dialect::fill(db, &s, &owner, &name)) {
-                    Some(cols) => self.load(i, &conn.clone(), Some(cols), move |nav, item, _, rows| {
-                        leaves(nav, item, rows);
-                        if let (Some(extra), Some(c)) = (extra, crate::app().open_conn(&conn)) {
-                            let (nav, item) = (*nav, item.clone());
-                            Conn::meta_query(&c, &extra, move |r| {
-                                if let Ok(r) = r {
-                                    crate::copy::quietly(|| leaves(&nav, &item, r.rows));
-                                }
-                            });
-                        }
+                    Some(cols) => self.load(i, &conn.clone(), Some(cols), move |_, rows, done| {
+                        let mut items = leaves(rows);
+                        let (Some(extra), Some(c)) = (extra, crate::app().open_conn(&conn)) else { return done(items) };
+                        Conn::meta_query(&c, &extra, move |r| {
+                            if let Ok(r) = r {
+                                items.extend(leaves(r.rows));
+                            }
+                            done(items);
+                        });
                     }),
-                    None => self.load(i, &conn, extra, move |nav, item, _, rows| leaves(nav, item, rows)),
+                    None => self.load(i, &conn, extra, move |_, rows, done| done(leaves(rows))),
                 }
             }
             _ => {}
         }
     }
 
-    fn add_folders(&self, parent: &TreeItemId, conn: &str, owner: &str, kind: Kind) {
-        for (label, k) in dialect::folders(kind) {
-            let text = if filter_of(conn, owner, k).is_some() { format!("{label} (Filtered)") } else { label.to_string() };
-            self.add(parent, &text, Node::Kind { conn: conn.into(), owner: owner.into(), kind: k }, true);
-        }
+    /// The object folders (Tables, Views, …) of `owner`.
+    fn folder_items(conn: &str, owner: &str, kind: Kind) -> Vec<Item> {
+        dialect::folders(kind)
+            .iter()
+            .map(|&(label, k)| {
+                let text = if filter_of(conn, owner, k).is_some() { format!("{label} (Filtered)") } else { label.to_string() };
+                Self::item(&text, Node::Kind { conn: conn.into(), owner: owner.into(), kind: k }, true)
+            })
+            .collect()
     }
 
-    /// Run a metadata query and replace the Loading placeholder with `fill`'s children.
-    fn load(&self, i: &TreeItemId, conn: &str, sql: Option<String>, fill: impl FnOnce(&Navigator, &TreeItemId, Kind, Vec<Vec<rsqldev_core::Cell>>) + 'static) {
+    /// Replace `i`'s children (the Loading placeholder) with `items` in one bulk update,
+    /// keeping a selection inside `i`; no children drop the expander.
+    fn fill(&self, i: NavItem, items: Vec<Item>) {
+        self.keeping_selection(i, || {
+            self.tree.replace_children(i, items);
+        });
+        self.settle(i);
+    }
+
+    /// Run a metadata query; `fill` turns its rows into `i`'s children and hands them to
+    /// `done`, at once or after a further query.
+    fn load(&self, i: NavItem, conn: &str, sql: Option<String>, fill: impl FnOnce(Kind, Vec<Vec<rsqldev_core::Cell>>, Done) + 'static) {
         let Some(c) = crate::app().open_conn(conn) else { return };
         let kind = c.borrow().kind;
         let sql = sql.unwrap_or_else(|| dialect::schemas_sql(kind).to_string());
         let nav = *self;
-        let item = i.clone();
         Conn::meta_query(&c, &sql, move |r| {
-            crate::copy::quietly(|| {
-                nav.tree.delete_children(&item);
-                match r {
-                    Ok(r) => fill(&nav, &item, kind, r.rows),
-                    Err(e) => {
-                        nav.add(&item, &format!("Error: {e}"), Node::Leaf, false);
-                    }
-                }
-            });
+            let done: Done = Box::new(move |items| nav.fill(i, items));
+            match r {
+                Ok(r) => fill(kind, r.rows, done),
+                Err(e) => done(vec![Self::item(&format!("Error: {e}"), Node::Leaf, false)]),
+            }
         });
     }
 
-    pub fn refresh(&self, i: &TreeItemId) {
-        match self.node(i) {
-            Node::Conn(_) | Node::Schemas { .. } | Node::Schema { .. } | Node::Kind { .. } | Node::Obj { .. } => {
-                self.tree.collapse(i);
+    /// Tables folder `i` is filled: one size query for the schema, then the bars. Errors show
+    /// nothing. Oracle tries dba_segments once per connection, else user_segments (login
+    /// user's tables only: the query returns nothing for other schemas). Skipped while one
+    /// for the same schema is queued.
+    fn load_sizes(&self, i: NavItem, conn: &str, owner: &str) {
+        if self.tree.children(i).is_empty() {
+            return;
+        }
+        let Some(c) = crate::app().open_conn(conn) else { return };
+        let db = c.borrow().kind;
+        let dba = db == Kind::Oracle && DBA.with(|d| d.borrow().get(conn).copied().unwrap_or(true));
+        let Some(tpl) = dialect::sizes_sql(db, dba) else { return };
+        let Some(guard) = Sizing::start((conn.to_string(), owner.to_string(), i.0)) else { return };
+        let sql = dialect::fill(db, tpl, owner, "");
+        let nav = *self;
+        let (conn, owner) = (conn.to_string(), owner.to_string());
+        Conn::meta_query(&c, &sql, move |r| {
+            drop(guard);
+            match r {
+                Ok(r) => {
+                    if nav.tree.parent(i).is_none() {
+                        return;
+                    }
+                    let kids: Vec<(NavItem, Node)> = nav.tree.children(i).into_iter().map(|k| (k, nav.tree.node(k))).collect();
+                    nav.tree.set_sizes(&sizes_by_name(&kids, &r.rows));
+                }
+                // ponytail: any error (not only ORA-00942 / ORA-01031) turns dba_segments off for
+                // the session; upgrade = flip only on those two codes.
+                Err(_) if dba => {
+                    DBA.with(|d| d.borrow_mut().insert(conn.clone(), false));
+                    if nav.tree.parent(i).is_some() {
+                        nav.load_sizes(i, &conn, &owner);
+                    }
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    pub fn refresh(&self, i: NavItem) {
+        match self.tree.node(i) {
+            n @ (Node::Conn(_) | Node::Schemas { .. } | Node::Schema { .. } | Node::Kind { .. } | Node::Obj { .. }) => {
+                self.collapse(i);
+                // An empty load dropped the expander: back for the reload.
+                self.keeping_selection(i, || self.tree.set_expandable(i, true));
                 self.tree.delete_children(i);
-                self.tree.append_item_with_data(i, "Loading…", Node::Loading, None, None);
+                // A schema's folders come without a query (see `expanding`).
+                if !matches!(n, Node::Schema { .. }) {
+                    self.add_loading(i);
+                }
                 self.tree.expand(i);
             }
             _ => {}
@@ -504,10 +675,10 @@ impl Navigator {
 
     /// Apply Filter… (`ask`) or Clear Filter on a folder: saved with the connection, the folder
     /// reloads with only the matching names and is labelled "(Filtered)".
-    fn set_filter(&self, i: &TreeItemId, conn: &str, owner: &str, kind: &'static str, ask: bool) {
+    fn set_filter(&self, i: NavItem, conn: &str, owner: &str, kind: &'static str, ask: bool) {
         let pat = if ask {
             let cur = filter_of(conn, owner, kind).unwrap_or_default();
-            match crate::ui::ask(&self.tree, "Name filter (% or * = any characters, _ = one character, plain text = contains):", "Apply Filter", &cur) {
+            match crate::ui::ask(&self.panel, "Name filter (% or * = any characters, _ = one character, plain text = contains):", "Apply Filter", &cur) {
                 Some(p) => p.trim().to_string(),
                 None => return,
             }
@@ -527,23 +698,23 @@ impl Navigator {
         }
         // Saved directly: App::save_conns would rebuild (and collapse) the whole tree.
         if let Err(e) = config::save_connections(&app.conns.borrow()) {
-            crate::ui::error(&self.tree, &format!("Saving the filter failed: {e}"));
+            crate::ui::error(&self.panel, &format!("Saving the filter failed: {e}"));
         }
-        let base = self.tree.get_item_text(i).unwrap_or_default().trim_end_matches(" (Filtered)").to_string();
-        self.tree.set_item_text(i, &if pat.is_empty() { base } else { format!("{base} (Filtered)") });
+        let base = self.tree.text(i).unwrap_or_default().trim_end_matches(" (Filtered)").to_string();
+        self.tree.set_text(i, &if pat.is_empty() { base } else { format!("{base} (Filtered)") });
         self.refresh(i);
     }
 
-    fn activated(&self, i: &TreeItemId) {
-        match self.node(i) {
+    fn activated(&self, i: NavItem) {
+        match self.tree.node(i) {
             Node::Conn(name) => crate::app().connect(&name, move |c| crate::app().open_worksheet(c)),
             Node::Obj { conn, owner, kind, name } => crate::app().open_object(&conn, &owner, kind, &name),
             _ => {}
         }
     }
 
-    fn context_menu(&self, i: &TreeItemId) {
-        let node = self.node(i);
+    fn context_menu(&self, i: NavItem) {
+        let node = self.tree.node(i);
         let mut b = Menu::builder();
         match &node {
             Node::Conn(name) => {
@@ -657,13 +828,12 @@ impl Navigator {
             }
         }
         let nav = *self;
-        let item = i.clone();
-        m.on_selected(move |e| nav.menu(e.get_id(), &item, node.clone()));
-        self.tree.popup_menu(&mut m, None);
+        m.on_selected(move |e| nav.menu(e.get_id(), i, node.clone()));
+        self.tree.widget().popup_menu(&mut m, None);
         m.destroy_menu();
     }
 
-    fn menu(&self, id: i32, i: &TreeItemId, node: Node) {
+    fn menu(&self, id: i32, i: NavItem, node: Node) {
         let app = crate::app();
         let node_copy = node.clone();
         match (id, node) {
@@ -671,39 +841,39 @@ impl Navigator {
             (M_FILTER | M_CLEAR_FILTER, Node::Kind { conn, owner, kind }) => self.set_filter(i, &conn, &owner, kind, id == M_FILTER),
             (M_CONNECT, Node::Conn(_)) => self.tree.expand(i),
             (M_DISCONNECT, Node::Conn(name)) => {
-                let (nav, i) = (*self, i.clone());
+                let nav = *self;
                 app.end_work(Some(&name.clone()), move || {
                     crate::app().disconnect(&name);
-                    nav.set_conn_image(&i, &name, false);
-                    nav.tree.collapse(&i);
-                    nav.tree.delete_children(&i);
-                    nav.tree.append_item_with_data(&i, "Loading…", Node::Loading, None, None);
+                    nav.set_conn_icon(i, &name, false);
+                    nav.collapse(i);
+                    nav.tree.delete_children(i);
+                    nav.add_loading(i);
                 });
             }
             (M_RENAME_CONN, Node::Conn(name)) => app.rename_connection(&name),
             (M_DUP_CONN, Node::Conn(name)) => app.duplicate_connection(&name),
             (M_RECONNECT, Node::Conn(name)) => {
-                let (nav, i) = (*self, i.clone());
+                let nav = *self;
                 app.end_work(Some(&name.clone()), move || {
                     crate::app().disconnect(&name);
                     // Expanding the Loading placeholder connects again.
-                    nav.refresh(&i);
+                    nav.refresh(i);
                 });
             }
             (M_WORKSHEET, Node::Conn(name)) => app.connect(&name, move |c| crate::app().open_worksheet(c)),
             (M_PROPS, Node::Conn(name)) => app.edit_connection(&name),
             (M_DELETE, Node::Conn(name)) => {
-                if crate::ui::confirm(&self.tree, &format!("Delete connection \"{name}\"?")) {
+                if crate::ui::confirm(&self.panel, &format!("Delete connection \"{name}\"?")) {
                     app.delete_connection(&name);
                 }
             }
             (id, Node::Obj { conn, owner, name, .. }) if crate::table_menu::handles(id) => {
                 let Some(c) = app.open_conn(&conn) else { return };
                 // Refresh the table list (renames, drops, copies) once the statements ran.
-                let (nav, item) = (*self, i.clone());
+                let nav = *self;
                 let done: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
-                    if let Some(p) = nav.tree.get_item_parent(&item) {
-                        nav.refresh(&p);
+                    if let Some(p) = nav.tree.parent(i) {
+                        nav.refresh(p);
                     }
                 });
                 crate::table_menu::run(id, c, owner, name, done);
@@ -712,31 +882,31 @@ impl Navigator {
             (M_NEW_USER | M_EDIT_USER | M_GRANT | M_REVOKE | M_DROP_USER, Node::Schemas { conn } | Node::Schema { conn, .. }) => {
                 let Some(c) = app.open_conn(&conn) else { return };
                 let user = if let Node::Schema { owner, .. } = &node_copy { owner.clone() } else { String::new() };
-                let (nav, item) = (*self, i.clone());
+                let nav = *self;
                 // Refresh the user list (the Other Users folder) afterwards.
-                let target = if id == M_NEW_USER { item } else { nav.tree.get_item_parent(&item).unwrap_or(item) };
-                user_action(id, c, user, std::rc::Rc::new(move || nav.refresh(&target)));
+                let target = if id == M_NEW_USER { i } else { nav.tree.parent(i).unwrap_or(i) };
+                user_action(id, c, user, std::rc::Rc::new(move || nav.refresh(target)));
             }
             (M_COMPILE_INVALID | M_PURGE_ALL, Node::Kind { conn, owner, .. }) => {
                 let Some(c) = app.open_conn(&conn) else { return };
                 let (sql, what) = if id == M_PURGE_ALL { ("PURGE RECYCLEBIN".to_string(), "Purge the recycle bin? Dropped tables can no longer be restored.") } else { (rsqldev_core::table_actions::compile_invalid(&owner), "Recompile the invalid objects of the schema?") };
-                if crate::ui::confirm_sql(&self.tree, what, &sql) {
-                    let (nav, item) = (*self, i.clone());
+                if crate::ui::confirm_sql(&self.panel, what, &sql) {
+                    let nav = *self;
                     Conn::work_query(&c, &sql, move |r| match r {
-                        Ok(_) => nav.refresh(&item),
-                        Err(e) => crate::ui::error(&nav.tree, &e),
+                        Ok(_) => nav.refresh(i),
+                        Err(e) => crate::ui::error(&nav.panel, &e),
                     });
                 }
             }
             (M_LINK_TEST, Node::Obj { conn, name, .. }) => {
                 let Some(c) = app.open_conn(&conn) else { return };
                 if !name.chars().all(|ch| ch.is_ascii_alphanumeric() || "_$#.@".contains(ch)) {
-                    return crate::ui::info(&self.tree, "This database link name needs to be tested by hand.");
+                    return crate::ui::info(&self.panel, "This database link name needs to be tested by hand.");
                 }
-                let tree = self.tree;
+                let panel = self.panel;
                 Conn::meta_query(&c, &format!("SELECT * FROM dual@{name}"), move |r| match r {
-                    Ok(_) => crate::ui::info(&tree, &format!("Database link {name}: OK")),
-                    Err(e) => crate::ui::error(&tree, &format!("Database link {name} failed:\n{e}")),
+                    Ok(_) => crate::ui::info(&panel, &format!("Database link {name}: OK")),
+                    Err(e) => crate::ui::error(&panel, &format!("Database link {name} failed:\n{e}")),
                 });
             }
             (M_NEW_OBJ, Node::Kind { conn, owner, kind }) => {
@@ -770,14 +940,14 @@ impl Navigator {
             }
             (M_NEW_TABLE, Node::Kind { conn, owner, .. }) => {
                 let Some(c) = app.open_conn(&conn) else { return };
-                let (nav, item) = (*self, i.clone());
-                crate::table_editor::create(c, owner, move || nav.refresh(&item));
+                let nav = *self;
+                crate::table_editor::create(c, owner, move || nav.refresh(i));
             }
             (M_EDIT_TABLE | M_NEW_INDEX, Node::Obj { conn, owner, name, .. }) => {
                 let Some(c) = app.open_conn(&conn) else { return };
-                let (nav, item) = (*self, i.clone());
+                let nav = *self;
                 let start = if id == M_NEW_INDEX { crate::table_editor::Start::Indexes } else { crate::table_editor::Start::Columns };
-                crate::table_editor::edit(c, owner, name, start, move || nav.refresh(&item));
+                crate::table_editor::edit(c, owner, name, start, move || nav.refresh(i));
             }
             (_, Node::Obj { conn, owner, kind, name }) => {
                 let Some(c) = app.open_conn(&conn) else { return };
@@ -787,7 +957,7 @@ impl Navigator {
                     M_DROP => {
                         let stmt = match (db, kind) {
                             (Kind::Postgres, dialect::FUNCTION | dialect::PROCEDURE) => format!("DROP {kind} {}.{name}", dialect::quote(db, &owner)),
-                            (Kind::Postgres, dialect::TRIGGER) => return crate::ui::info(&self.tree, "Drop the trigger from its table's Triggers tab (needs ON table)."),
+                            (Kind::Postgres, dialect::TRIGGER) => return crate::ui::info(&self.panel, "Drop the trigger from its table's Triggers tab (needs ON table)."),
                             // Index nodes are `table.index` here.
                             (Kind::Mysql | Kind::Mssql, dialect::INDEX) => match name.split_once('.') {
                                 Some((t, i)) => format!("DROP INDEX {} ON {}", dialect::quote(db, i), dialect::qualified(db, &owner, t)),
@@ -796,16 +966,16 @@ impl Navigator {
                             // Oracle names a database link bare (dots belong to the name) and
                             // only its owner can drop it.
                             (Kind::Oracle, dialect::DBLINK) if !owner.eq_ignore_ascii_case(&c.borrow().schema) => {
-                                return crate::ui::info(&self.tree, &format!("Only its owner can drop a database link: connect as {owner}."));
+                                return crate::ui::info(&self.panel, &format!("Only its owner can drop a database link: connect as {owner}."));
                             }
                             (Kind::Oracle, dialect::DBLINK) if name.chars().all(|ch| ch.is_ascii_alphanumeric() || "_$#.@".contains(ch)) => format!("DROP DATABASE LINK {name}"),
-                            (Kind::Oracle, dialect::DBLINK) => return crate::ui::info(&self.tree, "This database link name needs to be dropped by hand."),
+                            (Kind::Oracle, dialect::DBLINK) => return crate::ui::info(&self.panel, "This database link name needs to be dropped by hand."),
                             (Kind::Oracle, dialect::DIRECTORY) => format!("DROP DIRECTORY {}", dialect::quote(db, &name)),
                             (Kind::Oracle, dialect::JOB) => rsqldev_core::table_actions::job_action(&owner, &name, "DROP"),
                             (Kind::Oracle, dialect::PUBLIC_SYNONYM) => format!("DROP PUBLIC SYNONYM {}", dialect::quote(db, &name)),
                             _ => format!("DROP {kind} {q}"),
                         };
-                        if !crate::ui::confirm_sql(&self.tree, &format!("Drop {kind} {q}?"), &stmt) {
+                        if !crate::ui::confirm_sql(&self.panel, &format!("Drop {kind} {q}?"), &stmt) {
                             return;
                         }
                         stmt
@@ -813,7 +983,7 @@ impl Navigator {
                     M_COMPILE => format!("ALTER {} {q} COMPILE", if kind == dialect::PACKAGE { "PACKAGE" } else { kind }),
                     M_MV_REFRESH => match rsqldev_core::table_actions::refresh_mview(db, &owner, &name) {
                         Ok(s) => s,
-                        Err(e) => return crate::ui::info(&self.tree, &e),
+                        Err(e) => return crate::ui::info(&self.panel, &e),
                     },
                     M_JOB_RUN | M_JOB_STOP | M_JOB_ON | M_JOB_OFF => {
                         let action = match id {
@@ -823,45 +993,44 @@ impl Navigator {
                             _ => "DISABLE",
                         };
                         let s = rsqldev_core::table_actions::job_action(&owner, &name, action);
-                        if id == M_JOB_STOP && !crate::ui::confirm_sql(&self.tree, &format!("Stop job {q}?"), &s) {
+                        if id == M_JOB_STOP && !crate::ui::confirm_sql(&self.panel, &format!("Stop job {q}?"), &s) {
                             return;
                         }
                         s
                     }
                     M_FLASHBACK | M_PURGE => {
                         let s = rsqldev_core::table_actions::recycle(&name, id == M_FLASHBACK);
-                        if id == M_PURGE && !crate::ui::confirm_sql(&self.tree, "Purge it from the recycle bin? It can no longer be restored.", &s) {
+                        if id == M_PURGE && !crate::ui::confirm_sql(&self.panel, "Purge it from the recycle bin? It can no longer be restored.", &s) {
                             return;
                         }
                         s
                     }
                     M_TRIG_ON | M_TRIG_OFF => match rsqldev_core::table_actions::trigger_state(db, &owner, &name, id == M_TRIG_ON) {
                         Ok(s) => s,
-                        Err(e) => return crate::ui::info(&self.tree, &e),
+                        Err(e) => return crate::ui::info(&self.panel, &e),
                     },
                     M_RENAME_OBJ => {
-                        let Some(new) = crate::ui::ask(&self.tree, "New name:", &format!("Rename {}", kind.to_lowercase()), &rsqldev_core::ddl::shown(db, &name)) else { return };
+                        let Some(new) = crate::ui::ask(&self.panel, "New name:", &format!("Rename {}", kind.to_lowercase()), &rsqldev_core::ddl::shown(db, &name)) else { return };
                         match rsqldev_core::table_actions::rename_object(db, kind, &owner, &name, &new, &c.borrow().schema) {
-                            Ok(s) if crate::ui::confirm_sql(&self.tree, &format!("Rename {kind} {q}?"), &s) => s,
+                            Ok(s) if crate::ui::confirm_sql(&self.panel, &format!("Rename {kind} {q}?"), &s) => s,
                             Ok(_) => return,
-                            Err(e) => return crate::ui::info(&self.tree, &e),
+                            Err(e) => return crate::ui::info(&self.panel, &e),
                         }
                     }
                     M_REBUILD => match rsqldev_core::ddl::rebuild_index(db, &owner, "", &name) {
-                        Some(s) if crate::ui::confirm_sql(&self.tree, &format!("Rebuild index {q}?"), &s) => s,
+                        Some(s) if crate::ui::confirm_sql(&self.panel, &format!("Rebuild index {q}?"), &s) => s,
                         _ => return,
                     },
                     _ => return,
                 };
                 let nav = *self;
-                let item = i.clone();
                 Conn::work_query(&c, &sql, move |r| match r {
                     Ok(_) => {
-                        if let Some(p) = nav.tree.get_item_parent(&item) {
-                            nav.refresh(&p);
+                        if let Some(p) = nav.tree.parent(i) {
+                            nav.refresh(p);
                         }
                     }
-                    Err(e) => crate::ui::error(&nav.tree, &e),
+                    Err(e) => crate::ui::error(&nav.panel, &e),
                 });
             }
             _ => {}
@@ -902,12 +1071,11 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     let text = || TextCtrl::builder(&dlg).build();
     let name = text();
     let drivers = ordered_drivers();
-    // Engine icons, as in the Connections tree.
-    let dbtype = BitmapComboBox::builder(&dlg).with_style(ComboBoxStyle::ReadOnly).build();
-    for d in &drivers {
-        let label = if POPULAR.contains(&d.id.as_str()) { d.label.clone() } else { format!("{}  ({}-compatible)", d.label, d.category) };
-        dbtype.append(&label, crate::icons::bitmap(&crate::icons::conn_icon(&d.id, false), 16).as_ref());
-    }
+    // Native popup, no engine icons: BitmapComboBox's own popup on macOS has no hover highlight
+    // and stays on screen over other apps after Cmd+Tab.
+    let dbtype = Choice::builder(&dlg)
+        .with_choices(drivers.iter().map(|d| if POPULAR.contains(&d.id.as_str()) { d.label.clone() } else { format!("{}  ({}-compatible)", d.label, d.category) }).collect())
+        .build();
     let folder = text();
     let user = text();
     let pw = TextCtrl::builder(&dlg).with_style(TextCtrlStyle::Password).build();
@@ -968,7 +1136,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
 
     let load = move |c: &ConnConfig| {
         name.set_value(&c.name);
-        dbtype.set_selection(ordered_drivers().iter().position(|d| d.id == c.driver).unwrap_or(0) as i32);
+        dbtype.set_selection(ordered_drivers().iter().position(|d| d.id == c.driver).unwrap_or(0) as u32);
         folder.set_value(&c.folder);
         user.set_value(&c.user);
         pw.set_value(&if c.name.is_empty() { String::new() } else { config::get_password(&c.name).unwrap_or_default() });
@@ -997,7 +1165,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     let sync = {
         let (ru, rd) = (rows_user.clone(), rows_det.clone());
         move || {
-            let d = ordered_drivers()[dbtype.get_selection().max(0) as usize];
+            let d = ordered_drivers()[dbtype.get_selection().unwrap_or(0) as usize];
             let ora = d.backend == Kind::Oracle;
             let file_db = d.backend.is_file();
             let ct = ctype.get_selection().unwrap_or(0);
@@ -1017,11 +1185,16 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
                 }
             }
             dlg.layout();
+            // Grow (never shrink) to fit the visible rows: Oracle shows four more than the rest.
+            let (best, now) = (dlg.get_best_size(), dlg.get_size());
+            if best.height > now.height {
+                dlg.set_size(Size::new(now.width, best.height));
+                dlg.layout();
+            }
         }
     };
     let init = existing.cloned().unwrap_or_else(blank);
     load(&init);
-    sync();
     let orig: std::rc::Rc<std::cell::RefCell<Option<String>>> = std::rc::Rc::new(std::cell::RefCell::new(existing.map(|c| c.name.clone())));
     if let Some(i) = existing.and_then(|e| saved.iter().position(|c| c.name == e.name)) {
         list.set_item_state(i as i64, ListItemState::Selected, ListItemState::Selected);
@@ -1053,7 +1226,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     });
 
     let read = move || {
-        let d = ordered_drivers()[dbtype.get_selection().max(0) as usize];
+        let d = ordered_drivers()[dbtype.get_selection().unwrap_or(0) as usize];
         let mut c = ConnConfig {
             name: name.get_value().trim().to_string(),
             driver: d.id.clone(),
@@ -1171,6 +1344,7 @@ pub fn edit_dialog(parent: &Frame, existing: Option<&ConnConfig>, saved: &[ConnC
     s.add_sizer(&body, 1, SizerFlag::Expand, 0);
     s.add_sizer(&buttons, 0, SizerFlag::Expand | SizerFlag::All, 8);
     dlg.set_sizer(s, true);
+    sync();
     let code = dlg.show_modal();
     let (cfg, password) = (read(), pw.get_value());
     let old = orig.borrow().clone();
@@ -1206,4 +1380,24 @@ fn put<W: WxWidget + 'static>(g: &FlexGridSizer, dlg: &Dialog, label: &str, c: W
     g.add(&l, 0, SizerFlag::AlignCenterVertical, 0);
     g.add(&c, 1, SizerFlag::Expand, 0);
     (Box::new(l), Box::new(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(name: &str) -> Node {
+        Node::Obj { conn: "c".into(), owner: "S".into(), kind: dialect::TABLE, name: name.into() }
+    }
+
+    #[test]
+    fn sizes_map_by_name_not_label() {
+        // Recycle-bin style: the item shows "ORDERS" but its name is "BIN$x".
+        let children = [(NavItem(1), obj("BIN$x")), (NavItem(2), obj("T1")), (NavItem(3), obj("NO_SEG")), (NavItem(4), Node::Leaf)];
+        let row = |n: &str, b: &str| vec![Some(n.to_string()), Some(b.to_string())];
+        let rows = [row("BIN$x", "100"), row("T1", "2048.0"), row("GONE", "5"), vec![Some("NO_SEG".into()), None]];
+        let got = sizes_by_name(&children, &rows);
+        assert_eq!(got, vec![(NavItem(1), Some(100)), (NavItem(2), Some(2048)), (NavItem(3), None), (NavItem(4), None)]);
+        assert_eq!(sizes_by_name(&children[..1], &[row("BIN$x", "x")]), vec![(NavItem(1), None)]);
+    }
 }

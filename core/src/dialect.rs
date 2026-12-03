@@ -405,6 +405,36 @@ pub fn databases_sql(db: Db) -> Option<&'static str> {
     })
 }
 
+/// Per-table size of one schema, columns (name, bytes). None = file engines (no server-side size).
+/// `dba` picks dba_segments (any owner) over user_segments (own schema only).
+pub fn sizes_sql(db: Db, dba: bool) -> Option<&'static str> {
+    Some(match db {
+        // ponytail: LOB segments not counted (DBeaver neither); add dba_lobs join if users ask.
+        Db::Oracle if dba => "SELECT segment_name, SUM(bytes) FROM dba_segments WHERE owner = '{o}' AND segment_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION') GROUP BY segment_name",
+        // ponytail: LOB segments not counted (DBeaver neither); add dba_lobs join if users ask.
+        // user_segments are the login user's: rows only when `{o}` is that user (CURRENT_SCHEMA may differ).
+        Db::Oracle => "SELECT segment_name, SUM(bytes) FROM user_segments WHERE USER = '{o}' AND segment_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION') GROUP BY segment_name",
+        // ponytail: a partitioned parent (relkind 'p') has no storage of its own, so it shows no
+        // bar; upgrade = sum pg_partition_tree() leaves for 'p' rows.
+        Db::Postgres => "SELECT c.relname, pg_total_relation_size(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{o}' AND c.relkind IN ('r', 'p', 'm')",
+        Db::Mysql => "SELECT table_name, data_length + index_length FROM information_schema.tables WHERE table_schema = '{o}'",
+        Db::Mssql => "SELECT t.name, SUM(a.total_pages) * 8192 FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.partitions p ON p.object_id = t.object_id JOIN sys.allocation_units a ON a.container_id = p.partition_id WHERE s.name = '{o}' GROUP BY t.name",
+        Db::Clickhouse => "SELECT table, sum(bytes_on_disk) FROM system.parts WHERE database = '{o}' AND active GROUP BY table",
+        Db::Sqlite | Db::Duckdb => return None,
+    })
+}
+
+/// Byte count as a short binary label: largest whole unit, no decimals ("264M", "3G").
+pub fn fmt_size(bytes: u64) -> String {
+    const UNITS: [(u64, &str); 4] = [(1 << 40, "T"), (1 << 30, "G"), (1 << 20, "M"), (1 << 10, "K")];
+    for (scale, suffix) in UNITS {
+        if bytes >= scale {
+            return format!("{}{suffix}", bytes / scale);
+        }
+    }
+    format!("{bytes}")
+}
+
 pub fn current_schema_sql(db: Db) -> &'static str {
     match db {
         Db::Oracle => "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual",
@@ -1258,6 +1288,31 @@ mod tests {
         for db in [Db::Oracle, Db::Sqlite, Db::Duckdb] {
             assert!(databases_sql(db).is_none(), "{db:?}");
         }
+    }
+
+    #[test]
+    fn table_sizes_sql_per_engine() {
+        for db in [Db::Oracle, Db::Postgres, Db::Mysql, Db::Mssql, Db::Clickhouse] {
+            assert!(sizes_sql(db, true).unwrap().contains("{o}"), "{db:?}");
+        }
+        assert!(sizes_sql(Db::Oracle, true).unwrap().contains("TABLE PARTITION"));
+        let own = sizes_sql(Db::Oracle, false).unwrap();
+        assert!(own.contains("user_segments"));
+        // Only the login user's segments, never mapped onto another schema's tables.
+        assert!(fill(Db::Oracle, own, "SCOTT", "").contains("WHERE USER = 'SCOTT' AND"));
+        assert!(fill(Db::Oracle, own, "O'X", "").contains("USER = 'O''X'"));
+        assert!(sizes_sql(Db::Sqlite, true).is_none() && sizes_sql(Db::Duckdb, true).is_none());
+    }
+
+    #[test]
+    fn size_labels_binary_whole_units() {
+        assert_eq!(fmt_size(0), "0");
+        assert_eq!(fmt_size(512), "512");
+        assert_eq!(fmt_size(1024), "1K");
+        assert_eq!(fmt_size(65_536), "64K");
+        assert_eq!(fmt_size(4 * 1024 * 1024 + 1), "4M");
+        assert_eq!(fmt_size(264 * 1024 * 1024), "264M");
+        assert_eq!(fmt_size(3 << 30), "3G");
     }
 
     #[test]

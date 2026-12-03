@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.9.0 — 2026-12-03
+
+### Features
+- **Version update dialog**: when a newer version is out, rsqldev shows the current and new version with its date, the release notes and **Details…** / **Close** / **Upgrade…**. Upgrade downloads the new version for your computer, verifies it, installs it and restarts rsqldev. Close stops the start-up reminder for that version; Help ▸ Check for Updates still shows it.
+- Connections tree shows each connection's details (user@host) in grey after its name, DBeaver style.
+- **Table sizes** in Tables folders: each table's storage size with a bar relative to the largest table in the folder (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle, ClickHouse). One query per schema, loaded after the list; turn it off in Preferences (**Show table sizes in the Connections tree**).
+- Type a name in the Connections tree to jump to it.
+- Connection dialog: **Database Type** is a native dropdown, and the dialog grows to fit Oracle's options.
+
+### Bug fixes
+- Cancelling the password prompt (or a failed connect) while expanding a connection no longer leaves it stuck on "Loading…"; expanding again retries.
+
 ## v0.8.4 — 2026-12-03
 
 ### Features

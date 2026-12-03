@@ -9,6 +9,7 @@ mod copy;
 mod data_editor;
 mod conn;
 mod connections;
+mod nav_tree;
 mod datapump_export;
 mod datapump_tab;
 mod datapump_import;
@@ -133,13 +134,6 @@ const ID_SEARCH_SOURCE: i32 = ID_HIGHEST + 72;
 const ID_RECENT_OBJS: i32 = ID_HIGHEST + 73;
 const ID_PRINT: i32 = ID_HIGHEST + 74;
 const ID_WORD_WRAP: i32 = ID_HIGHEST + 75;
-const ID_UPDATE_NOW: i32 = ID_HIGHEST + 76;
-const ID_UPDATE_LATER: i32 = ID_HIGHEST + 77;
-
-thread_local! {
-    /// Bar above the tabs offering a newer version found by the start-up check (no dialog).
-    static UPDATE_BAR: std::cell::Cell<Option<InfoBar>> = const { std::cell::Cell::new(None) };
-}
 const ID_DESCRIBE: i32 = ID_HIGHEST + 61;
 
 enum Page {
@@ -553,29 +547,36 @@ impl App {
         self.connect_with(name, None, f)
     }
 
-    fn connect_with(&self, name: &str, pw: Option<String>, f: impl FnOnce(ConnRef) + 'static) {
-        self.connect_full(name, pw, None, f)
+    /// `connect`, but `f` also hears about failure: None after a cancelled password
+    /// prompt or a failed login (the error was already shown; a cancel shows nothing).
+    pub fn try_connect(&self, name: &str, f: impl FnOnce(Option<ConnRef>) + 'static) {
+        self.connect_full(name, None, None, f)
     }
 
-    /// `new_pw`: Oracle password change on login (expired password).
-    fn connect_full(&self, name: &str, pw: Option<String>, new_pw: Option<String>, f: impl FnOnce(ConnRef) + 'static) {
+    fn connect_with(&self, name: &str, pw: Option<String>, f: impl FnOnce(ConnRef) + 'static) {
+        self.connect_full(name, pw, None, move |c| {
+            if let Some(c) = c {
+                f(c)
+            }
+        })
+    }
+
+    /// `new_pw`: Oracle password change on login (expired password). `f` gets None when
+    /// the connection did not come up.
+    fn connect_full(&self, name: &str, pw: Option<String>, new_pw: Option<String>, f: impl FnOnce(Option<ConnRef>) + 'static) {
         let existing = self.open.borrow().get(name).cloned();
         if let Some(c) = existing.filter(|c| !c.borrow().failed()) {
             let c2 = c.clone();
-            return Conn::when_ready(&c, move |r| {
-                if r.is_ok() {
-                    f(c2)
-                }
-            });
+            return Conn::when_ready(&c, move |r| f(r.is_ok().then_some(c2)));
         }
-        let Some(mut cfg) = self.conns.borrow().iter().find(|c| c.name == name).cloned() else { return };
+        let Some(mut cfg) = self.conns.borrow().iter().find(|c| c.name == name).cloned() else { return f(None) };
         let file = registry::find(&cfg.driver).is_some_and(|d| d.backend.is_file());
         let pw = match pw.or_else(|| cfg.save_password.then(|| config::get_password(name)).flatten()) {
             Some(p) => p,
             None if file => String::new(),
             None => match ui::ask_password(&self.frame, &format!("Password for {}@{}:", cfg.user, cfg.name)) {
                 Some(p) => p,
-                None => return,
+                None => return f(None),
             },
         };
         self.frame.set_status_text(&format!("Connecting to {name}…"), 0);
@@ -601,7 +602,7 @@ impl App {
                         app.status(0, &format!("Password of {name} changed"));
                     }
                     run_startup(&c2, &startup);
-                    f(c2)
+                    f(Some(c2))
                 }
                 Err(fail) => {
                     app.open.borrow_mut().remove(&name);
@@ -609,18 +610,24 @@ impl App {
                     match fail.missing_driver.as_deref().and_then(registry::find) {
                         Some(d) => driver_manager::download_with_progress(&app.frame, d, move |ok| {
                             if ok {
-                                crate::app().connect_with(&name, Some(pw), f);
+                                crate::app().connect_full(&name, Some(pw), None, f);
+                            } else {
+                                f(None)
                             }
                         }),
                         // Oracle expired password: ask for a new one and log in with it.
                         None if fail.error.contains("ORA-28001") => {
-                            let Some(np) = ui::ask_password(&app.frame, &format!("The password of {name} has expired.\n\nNew password:")) else { return };
+                            let Some(np) = ui::ask_password(&app.frame, &format!("The password of {name} has expired.\n\nNew password:")) else { return f(None) };
                             if ui::ask_password(&app.frame, "Confirm the new password:").as_deref() != Some(np.as_str()) {
-                                return ui::error(&app.frame, "The passwords differ; the password was not changed.");
+                                ui::error(&app.frame, "The passwords differ; the password was not changed.");
+                                return f(None);
                             }
                             crate::app().connect_full(&name, Some(pw), Some(np), f);
                         }
-                        None => ui::error(&app.frame, &format!("Connection \"{name}\" failed:\n\n{}", fail.error)),
+                        None => {
+                            ui::error(&app.frame, &format!("Connection \"{name}\" failed:\n\n{}", fail.error));
+                            f(None)
+                        }
                     }
                 }
             }
@@ -1462,8 +1469,9 @@ fn found_objects(c: &ConnRef, pattern: &str, cb: impl FnOnce(Vec<(String, String
 
 /// Status bar activity: an animated bar and elapsed time whenever a connection is connecting,
 /// executing or fetching (see `worker::busy`), so long work never looks like a hang.
-/// Look up the latest release in the background. On start (`manual` false) a newer version
-/// only shows in the status bar; Help ▸ Check for Updates reports either way.
+/// Look up the latest release in the background and show the Version update dialog for a
+/// newer one. On start (`manual` false) a version whose dialog was closed is not offered again,
+/// and nothing is said when there is none; Help ▸ Check for Updates reports either way.
 fn check_updates(manual: bool) {
     use rsqldev_core::download;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -1475,20 +1483,9 @@ fn check_updates(manual: bool) {
         let cur = env!("CARGO_PKG_VERSION");
         match r {
             Ok(r) if download::is_newer(&r.version, cur) => {
-                let v = r.version;
-                app().status(0, &format!("rsqldev {v} is available (you have {cur}): Help ▸ Check for Updates"));
-                match r.asset {
-                    asset if !manual => offer_update(v, cur, asset),
-                    Some((url, sha)) => {
-                        if ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nDownload and install it now? rsqldev restarts; open worksheets are kept and offered on the Start Page.")) {
-                            install_update(v, url, sha);
-                        }
-                    }
-                    None => {
-                        if ui::confirm(&app().frame, &format!("rsqldev {v} is available (you have {cur}).\n\nOpen the download page?")) {
-                            ui::open_url(download::DOWNLOAD_PAGE);
-                        }
-                    }
+                app().status(0, &format!("rsqldev {} is available (you have {cur}): Help ▸ Check for Updates", r.version));
+                if manual || app().prefs().update_dismissed != r.version {
+                    update_dialog(r);
                 }
             }
             Ok(_) if manual => ui::info(&app().frame, &format!("rsqldev {cur} is the latest version.")),
@@ -1499,22 +1496,73 @@ fn check_updates(manual: bool) {
     });
 }
 
-/// Start-up check found `v`: say so in the bar above the tabs, with Install / Later buttons.
-fn offer_update(v: String, cur: &str, mut asset: Option<(String, String)>) {
-    let Some(bar) = UPDATE_BAR.with(|b| b.get()) else { return };
-    bar.add_button(ID_UPDATE_NOW, if asset.is_some() { "Install and Restart" } else { "Download Page" });
-    bar.add_button(ID_UPDATE_LATER, "Later");
-    let ver = v.clone();
-    bar.on_button(move |e| {
-        bar.dismiss();
-        if e.get_id() == ID_UPDATE_NOW {
-            match asset.take() {
-                Some((url, sha)) => install_update(ver.clone(), url, sha),
-                None => ui::open_url(rsqldev_core::download::DOWNLOAD_PAGE),
+/// DBeaver-style "Version update": both versions, the release notes, Details… (release page),
+/// Close (not offered again on start) and Upgrade… (download, verify, swap in, restart).
+fn update_dialog(r: rsqldev_core::download::Release) {
+    let a = app();
+    let cur = env!("CARGO_PKG_VERSION");
+    let dlg = Dialog::builder(&a.frame, "Version update").with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder).with_size(760, 540).build();
+    let head = StaticText::builder(&dlg).with_label("New version of rsqldev is available.").build();
+    if let Some(mut f) = SystemSettings::get_font(SystemFont::DefaultGuiFont) {
+        f.make_bold();
+        head.set_font(&f);
+    }
+    let grid = FlexGridSizer::builder(0, 2).with_vgap(6).with_hgap(16).build();
+    let date = if r.date.is_empty() { String::new() } else { format!("    ({})", r.date) };
+    for (l, v) in [("Current version:", cur.to_string()), ("New version:", format!("{}{date}", r.version))] {
+        grid.add(&StaticText::builder(&dlg).with_label(l).build(), 0, SizerFlag::empty(), 0);
+        grid.add(&StaticText::builder(&dlg).with_label(&v).build(), 0, SizerFlag::empty(), 0);
+    }
+    // CHANGELOG Markdown, lightly unmarked: "### Features" → "Features:", no ** emphasis.
+    let text = r.notes.trim().lines().map(|l| l.strip_prefix("### ").map_or_else(|| l.replace("**", ""), |h| format!("{h}:"))).collect::<Vec<_>>().join("\n");
+    let notes = TextCtrl::builder(&dlg)
+        .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly)
+        .with_value(if text.is_empty() { "No release notes." } else { &text })
+        .build();
+    let foot = StaticText::builder(&dlg)
+        .with_label(&match r.asset {
+            Some(_) => format!("Upgrade downloads {} for this computer, verifies it, installs it and restarts rsqldev. Open worksheets are kept.", r.version),
+            None => format!("Press \"Details…\" to open the web page where you can download {}.", r.version),
+        })
+        .build();
+    let details = Button::builder(&dlg).with_label("Details…").build();
+    let close = Button::builder(&dlg).with_label("Close").build();
+    let upgrade = Button::builder(&dlg).with_label("Upgrade…").build();
+    upgrade.enable(r.asset.is_some());
+    if r.asset.is_some() {
+        upgrade.set_default();
+    }
+    let page = r.page.clone();
+    details.on_click(move |_| ui::open_url(&page));
+    close.on_click(move |_| dlg.end_modal(ID_CANCEL));
+    upgrade.on_click(move |_| dlg.end_modal(ID_OK));
+    let buttons = BoxSizer::builder(Orientation::Horizontal).build();
+    buttons.add(&details, 0, SizerFlag::empty(), 0);
+    buttons.add_stretch_spacer(1);
+    buttons.add(&close, 0, SizerFlag::Right, 8);
+    buttons.add(&upgrade, 0, SizerFlag::empty(), 0);
+    let s = BoxSizer::builder(Orientation::Vertical).build();
+    s.add(&head, 0, SizerFlag::All, 12);
+    s.add_sizer(&grid, 0, SizerFlag::Left | SizerFlag::Right, 12);
+    s.add(&StaticText::builder(&dlg).with_label("Notes:").build(), 0, SizerFlag::Left | SizerFlag::Right | SizerFlag::Top, 12);
+    s.add(&notes, 1, SizerFlag::Expand | SizerFlag::All, 12);
+    s.add(&foot, 0, SizerFlag::Left | SizerFlag::Right, 12);
+    s.add_sizer(&buttons, 0, SizerFlag::Expand | SizerFlag::All, 12);
+    dlg.set_sizer(s, true);
+    dlg.set_escape_id(ID_CANCEL);
+    dlg.centre();
+    let go = dlg.show_modal() == ID_OK;
+    dlg.destroy();
+    match (go, r.asset) {
+        (true, Some((url, sha))) => install_update(r.version, url, sha),
+        _ => {
+            let mut p = a.prefs();
+            if p.update_dismissed != r.version {
+                p.update_dismissed = r.version;
+                a.set_prefs(p);
             }
         }
-    });
-    bar.show_message(&format!("rsqldev {v} is available (you have {cur})."), InfoBarStyle::Information);
+    }
 }
 
 /// Download the release in the background (progress in the status bar), swap it in, restart.
@@ -2022,9 +2070,6 @@ fn start(prefs0: config::Prefs) {
         split.split_vertically(&left, &nb, 300);
         split.set_minimum_pane_size(140);
         let s = BoxSizer::builder(Orientation::Vertical).build();
-        let update_bar = InfoBar::builder(&frame).build();
-        UPDATE_BAR.with(|b| b.set(Some(update_bar)));
-        s.add(&update_bar, 0, SizerFlag::Expand, 0);
         s.add(&split, 1, SizerFlag::Expand, 0);
         frame.set_sizer(s, true);
 
