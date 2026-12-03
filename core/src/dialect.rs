@@ -412,7 +412,10 @@ pub fn sizes_sql(db: Db, dba: bool) -> Option<&'static str> {
         // ponytail: LOB segments not counted (DBeaver neither); add dba_lobs join if users ask.
         Db::Oracle if dba => "SELECT segment_name, SUM(bytes) FROM dba_segments WHERE owner = '{o}' AND segment_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION') GROUP BY segment_name",
         // ponytail: LOB segments not counted (DBeaver neither); add dba_lobs join if users ask.
-        Db::Oracle => "SELECT segment_name, SUM(bytes) FROM user_segments WHERE segment_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION') GROUP BY segment_name",
+        // user_segments are the login user's: rows only when `{o}` is that user (CURRENT_SCHEMA may differ).
+        Db::Oracle => "SELECT segment_name, SUM(bytes) FROM user_segments WHERE USER = '{o}' AND segment_type IN ('TABLE', 'TABLE PARTITION', 'TABLE SUBPARTITION') GROUP BY segment_name",
+        // ponytail: a partitioned parent (relkind 'p') has no storage of its own, so it shows no
+        // bar; upgrade = sum pg_partition_tree() leaves for 'p' rows.
         Db::Postgres => "SELECT c.relname, pg_total_relation_size(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{o}' AND c.relkind IN ('r', 'p', 'm')",
         Db::Mysql => "SELECT table_name, data_length + index_length FROM information_schema.tables WHERE table_schema = '{o}'",
         Db::Mssql => "SELECT t.name, SUM(a.total_pages) * 8192 FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.partitions p ON p.object_id = t.object_id JOIN sys.allocation_units a ON a.container_id = p.partition_id WHERE s.name = '{o}' GROUP BY t.name",
@@ -1293,7 +1296,11 @@ mod tests {
             assert!(sizes_sql(db, true).unwrap().contains("{o}"), "{db:?}");
         }
         assert!(sizes_sql(Db::Oracle, true).unwrap().contains("TABLE PARTITION"));
-        assert!(sizes_sql(Db::Oracle, false).unwrap().contains("user_segments"));
+        let own = sizes_sql(Db::Oracle, false).unwrap();
+        assert!(own.contains("user_segments"));
+        // Only the login user's segments, never mapped onto another schema's tables.
+        assert!(fill(Db::Oracle, own, "SCOTT", "").contains("WHERE USER = 'SCOTT' AND"));
+        assert!(fill(Db::Oracle, own, "O'X", "").contains("USER = 'O''X'"));
         assert!(sizes_sql(Db::Sqlite, true).is_none() && sizes_sql(Db::Duckdb, true).is_none());
     }
 
