@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.9.1 — 2026-12-03
+
+### Bug fixes
+- macOS: expanding or collapsing a folder in the Connections tree no longer flashes every row with the same name for a moment.
+
 ## v0.9.0 — 2026-12-03
 
 ### Features

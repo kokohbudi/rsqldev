@@ -2,6 +2,9 @@
 # so the app also runs on older macOS versions.
 [env]
 MACOSX_DEPLOYMENT_TARGET = "11.0"
+# wxWidgets source with patches/ applied (scripts/wx-src.sh). Left empty, wxdragon-sys
+# downloads the plain release into it: fine off macOS (the patches touch only src/osx).
+WXWIDGETS_DIR = { value = "target/wx-3.3.4-patched", relative = true }
 
 # Windows cross-build from macOS (brew install mingw-w64).
 [target.x86_64-pc-windows-gnu]

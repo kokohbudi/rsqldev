@@ -1,0 +1,43 @@
+wxWidgets 3.3.4, macOS: custom DataView renderers draw the last prepared row's value in every
+row during the NSOutlineView expand/collapse animation (wx issue #25162, open). Each cell keeps
+its own value. ponytail: re-diff on a wx bump, drop once upstream fixes #25162.
+Applied by scripts/wx-src.sh.
+
+--- a/src/osx/cocoa/dataview.mm
++++ b/src/osx/cocoa/dataview.mm
+@@ -121,6 +121,10 @@
+ {
+ @public
+     wxDataViewCustomRenderer* customRenderer; // not owned by the class
++    // The row's value, taken when the cell was prepared: AppKit redraws cached
++    // cells during the expand/collapse animation without willDisplayCell, when
++    // the shared renderer holds the last prepared row's value (wx #25162).
++    wxVariant value;
+ }
+ 
+     -(id) init;
+@@ -145,6 +149,7 @@
+     if (self != nil)
+     {
+         customRenderer = renderer;
++        renderer->GetValue(value);
+     }
+     return self;
+ }
+@@ -155,6 +160,7 @@
+ 
+     copy = [[[self class] allocWithZone:zone] init];
+     copy->customRenderer = customRenderer;
++    copy->value = value;
+ 
+     return copy;
+ }
+@@ -1095,6 +1101,8 @@
+     }
+ 
+     wxDataViewCustomRenderer * const renderer = obj->customRenderer;
++    if ( !obj->value.IsNull() )
++        renderer->SetValue(obj->value);
+ 
+     // if this method is called everything is already setup correctly,
+     CGContextRef context = [[NSGraphicsContext currentContext] CGContext];
