@@ -539,15 +539,8 @@ impl NavTree {
         self.change(it, |i| i.icon = icon);
     }
 
-    /// Set the size bar; redraws all siblings when the largest size changes.
-    #[allow(dead_code)] // table sizes (plan Task 5)
-    pub fn set_size(&self, it: NavItem, size: Option<u64>) {
-        self.set_sizes(&[(it, size)]);
-    }
-
-    /// Batch `set_size` with one view notification: all children of parents whose
+    /// Set size bars with one view notification: all children of parents whose
     /// largest size changed, else just the changed items.
-    #[allow(dead_code)] // table sizes (plan Task 5)
     pub fn set_sizes(&self, sizes: &[(NavItem, Option<u64>)]) {
         let Some(sh) = self.shared() else { return };
         let rows = {

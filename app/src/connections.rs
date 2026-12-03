@@ -31,6 +31,20 @@ fn rgb(c: u32) -> (u8, u8, u8) {
     ((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
+thread_local! {
+    /// Oracle size query per connection name: false once dba_segments failed (absent = try it).
+    static DBA: std::cell::RefCell<std::collections::HashMap<String, bool>> = Default::default();
+}
+
+/// Map (name, bytes) rows onto a folder's children by object name (not label); children
+/// without a row, non-objects and unparsable byte counts get None.
+fn sizes_by_name(children: &[(NavItem, Node)], rows: &[Vec<rsqldev_core::Cell>]) -> Vec<(NavItem, Option<u64>)> {
+    // Drivers may hand NUMBER back as "123" or "123.0".
+    let bytes = |s: &str| s.parse::<u64>().ok().or_else(|| s.parse::<f64>().ok().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64));
+    let by_name: std::collections::HashMap<&str, u64> = rows.iter().filter_map(|r| Some((r.first()?.as_deref()?, bytes(r.get(1)?.as_deref()?.trim())?))).collect();
+    children.iter().map(|(it, n)| (*it, if let Node::Obj { name, .. } = n { by_name.get(name.as_str()).copied() } else { None })).collect()
+}
+
 const M_CONNECT: i32 = 7101;
 const M_DISCONNECT: i32 = 7102;
 const M_WORKSHEET: i32 = 7103;
@@ -473,6 +487,9 @@ impl Navigator {
                     // ponytail: generic wx (Windows) re-queries children per insert under an open
                     // parent, O(n²) for huge folders; fill while collapsed if that bites.
                     nav.tree.append_many(item, items);
+                    if kind == dialect::TABLE && crate::app().prefs().nav_sizes {
+                        nav.load_sizes(item, &conn, &owner);
+                    }
                     true
                 });
             }
@@ -551,6 +568,42 @@ impl Navigator {
                     nav.settle(i);
                 }
             });
+        });
+    }
+
+    /// Tables folder `i` is filled: one size query for the schema, then the bars. Errors show
+    /// nothing. Oracle tries dba_segments once per connection, else user_segments (own schema).
+    fn load_sizes(&self, i: NavItem, conn: &str, owner: &str) {
+        if self.tree.children(i).is_empty() {
+            return;
+        }
+        let Some(c) = crate::app().open_conn(conn) else { return };
+        let db = c.borrow().kind;
+        let oracle = db == Kind::Oracle;
+        let dba = oracle && DBA.with(|d| d.borrow().get(conn).copied().unwrap_or(true));
+        // user_segments lists the login schema only: no bars for other schemas.
+        if oracle && !dba && !c.borrow().schema.eq_ignore_ascii_case(owner) {
+            return;
+        }
+        let Some(tpl) = dialect::sizes_sql(db, dba) else { return };
+        let sql = dialect::fill(db, tpl, owner, "");
+        let nav = *self;
+        let (conn, owner) = (conn.to_string(), owner.to_string());
+        Conn::meta_query(&c, &sql, move |r| match r {
+            Ok(r) => {
+                if nav.tree.parent(i).is_none() {
+                    return;
+                }
+                let kids: Vec<(NavItem, Node)> = nav.tree.children(i).into_iter().map(|k| (k, nav.tree.node(k))).collect();
+                nav.tree.set_sizes(&sizes_by_name(&kids, &r.rows));
+            }
+            Err(_) if dba => {
+                DBA.with(|d| d.borrow_mut().insert(conn.clone(), false));
+                if nav.tree.parent(i).is_some() {
+                    nav.load_sizes(i, &conn, &owner);
+                }
+            }
+            Err(_) => {}
         });
     }
 
@@ -1275,4 +1328,24 @@ fn put<W: WxWidget + 'static>(g: &FlexGridSizer, dlg: &Dialog, label: &str, c: W
     g.add(&l, 0, SizerFlag::AlignCenterVertical, 0);
     g.add(&c, 1, SizerFlag::Expand, 0);
     (Box::new(l), Box::new(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obj(name: &str) -> Node {
+        Node::Obj { conn: "c".into(), owner: "S".into(), kind: dialect::TABLE, name: name.into() }
+    }
+
+    #[test]
+    fn sizes_map_by_name_not_label() {
+        // Recycle-bin style: the item shows "ORDERS" but its name is "BIN$x".
+        let children = [(NavItem(1), obj("BIN$x")), (NavItem(2), obj("T1")), (NavItem(3), obj("NO_SEG")), (NavItem(4), Node::Leaf)];
+        let row = |n: &str, b: &str| vec![Some(n.to_string()), Some(b.to_string())];
+        let rows = [row("BIN$x", "100"), row("T1", "2048.0"), row("GONE", "5"), vec![Some("NO_SEG".into()), None]];
+        let got = sizes_by_name(&children, &rows);
+        assert_eq!(got, vec![(NavItem(1), Some(100)), (NavItem(2), Some(2048)), (NavItem(3), None), (NavItem(4), None)]);
+        assert_eq!(sizes_by_name(&children[..1], &[row("BIN$x", "x")]), vec![(NavItem(1), None)]);
+    }
 }

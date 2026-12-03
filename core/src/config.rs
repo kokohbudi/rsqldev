@@ -117,6 +117,8 @@ pub struct Prefs {
     pub code_templates: BTreeMap<String, String>,
     /// File ▸ Recent Files, newest first.
     pub recent_files: Vec<String>,
+    /// Connections tree: size bar on each table in a Tables folder (one query per schema).
+    pub nav_sizes: bool,
 }
 
 /// Connection colours offered in the dialog: (name, RGB).
@@ -186,6 +188,7 @@ impl Default for Prefs {
             reopen_worksheets: true,
             code_templates: default_templates(),
             recent_files: vec![],
+            nav_sizes: true,
         }
     }
 }
